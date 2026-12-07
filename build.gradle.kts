@@ -52,6 +52,7 @@ dependencies {
     compileOnly("org.lz4:lz4-java:1.8.0")
 
     testImplementation("dev.folia:folia-api:26.2.build.7-beta")
+    testImplementation("com.github.YiC200333:XConomyAPI:2.25.1")
     testImplementation("org.junit.jupiter:junit-jupiter:5.12.2")
     testImplementation("org.mockito:mockito-core:5.18.0")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")

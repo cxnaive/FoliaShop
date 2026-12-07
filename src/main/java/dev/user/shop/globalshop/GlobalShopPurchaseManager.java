@@ -125,7 +125,7 @@ public class GlobalShopPurchaseManager {
                 }
             }
 
-            // 4. 预检买家余额（仅作友好提示，实际扣款在 commit 后）
+            // 4. 预检买家余额（仅作友好提示，实际扣款在 commit 前）
             Player buyer = Bukkit.getPlayer(task.buyerUuid());
             if (buyer == null || !buyer.isOnline()) {
                 conn.rollback();
@@ -176,7 +176,7 @@ public class GlobalShopPurchaseManager {
             // 8. 扣除买家金钱（在 commit 之前：扣款失败则整事务 rollback，
             //    listing 回到 ACTIVE、卖家收益与交易记录从未提交，不存在时间窗口，
             //    卖家不可能领到收益 → 杜绝「扣款失败异步回滚 vs 卖家领取」的刷钱竞态）
-            boolean withdrawn = xconomyAPI.changePlayerBalance(buyer.getUniqueId(), buyer.getName(), BigDecimal.valueOf(-price), false) == 0;
+            boolean withdrawn = chargeBuyer(xconomyAPI, buyer.getUniqueId(), buyer.getName(), price);
             if (!withdrawn) {
                 conn.rollback();
                 sendResult(task, GlobalShopPurchaseResult.fail("§c扣款失败，请稍后再试"));
@@ -187,8 +187,14 @@ public class GlobalShopPurchaseManager {
             try {
                 conn.commit();
             } catch (Exception commitEx) {
-                plugin.getLogger().severe("[全球商店] 购买 commit 失败，已退款补偿! buyer=" + task.buyerName + " listing=" + listingId + " price=" + price + " err=" + commitEx.getMessage());
-                xconomyAPI.changePlayerBalance(buyer.getUniqueId(), buyer.getName(), BigDecimal.valueOf(price), false);
+                boolean refunded = false;
+                try {
+                    refunded = refundBuyer(xconomyAPI, buyer.getUniqueId(), buyer.getName(), price);
+                } catch (Exception refundEx) {
+                    plugin.getLogger().severe("[全球商店] 退款补偿异常: " + refundEx.getMessage());
+                }
+                plugin.getLogger().severe("[全球商店] 购买 commit 失败，退款补偿" + (refunded ? "成功" : "失败")
+                        + "! buyer=" + task.buyerName + " listing=" + listingId + " price=" + price + " err=" + commitEx.getMessage());
                 throw commitEx;
             }
 
@@ -264,6 +270,16 @@ public class GlobalShopPurchaseManager {
         plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
             task.callback.accept(result);
         });
+    }
+
+    static boolean chargeBuyer(XConomyAPI api, UUID uuid, String name, double price) {
+        return Double.isFinite(price) && price > 0
+                && api.changePlayerBalance(uuid, name, BigDecimal.valueOf(price), false) == 0;
+    }
+
+    static boolean refundBuyer(XConomyAPI api, UUID uuid, String name, double price) {
+        return Double.isFinite(price) && price > 0
+                && api.changePlayerBalance(uuid, name, BigDecimal.valueOf(price), true) == 0;
     }
 
     public void shutdown() {
