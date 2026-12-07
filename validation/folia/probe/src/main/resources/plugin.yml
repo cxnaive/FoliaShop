@@ -1,0 +1,16 @@
+name: FoliaShopValidationProbe
+version: 1.0.0
+main: dev.user.shop.probe.FoliaShopProbePlugin
+api-version: '26.2'
+folia-supported: true
+softdepend: [XConomy, PlayerPoints]
+
+commands:
+  fsprobe:
+    description: Isolated validation probe (loopback only)
+    permission: foliashop.probe
+    usage: /<command> <inv|clearinv|give|fillinv|bal|setbal|points|setpoints> ...
+
+permissions:
+  foliashop.probe:
+    default: op
