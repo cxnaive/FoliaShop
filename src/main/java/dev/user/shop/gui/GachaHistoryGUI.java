@@ -2,6 +2,7 @@ package dev.user.shop.gui;
 
 import dev.user.shop.FoliaShopPlugin;
 import dev.user.shop.gacha.GachaManager;
+import dev.user.shop.util.FoliaSchedulerUtil;
 import dev.user.shop.util.ItemUtil;
 import dev.user.shop.util.MessageUtil;
 import org.bukkit.Material;
@@ -52,10 +53,10 @@ public class GachaHistoryGUI extends AbstractGUI {
     }
 
     private void loadRecords() {
-        plugin.getGachaManager().getPlayerGachaRecords(player.getUniqueId(), records -> {
-            // 回调可能在异步线程，需要切换到主线程更新GUI
-            plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
-                if (!player.isOnline() || player.getOpenInventory().getTopInventory() != inventory) {
+        plugin.getGachaManager().getPlayerGachaRecords(player.getUniqueId(), records ->
+            // 切换到玩家所属实体区域线程更新 GUI
+            FoliaSchedulerUtil.runOnPlayer(plugin, player, () -> {
+                if (player.getOpenInventory().getTopInventory() != inventory) {
                     return;
                 }
 
@@ -81,8 +82,8 @@ public class GachaHistoryGUI extends AbstractGUI {
                     setItem(slots[slotIndex], displayItem);
                     slotIndex++;
                 }
-            });
-        });
+            })
+        );
     }
 
     private ItemStack createRecordItem(GachaManager.GachaRecord record) {

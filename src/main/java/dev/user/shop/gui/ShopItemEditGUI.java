@@ -2,6 +2,7 @@ package dev.user.shop.gui;
 
 import dev.user.shop.FoliaShopPlugin;
 import dev.user.shop.shop.ShopItem;
+import dev.user.shop.util.FoliaSchedulerUtil;
 import dev.user.shop.util.ItemUtil;
 import org.bukkit.Material;
 import org.bukkit.entity.Player;
@@ -10,9 +11,21 @@ import org.bukkit.inventory.ItemStack;
 import java.util.ArrayList;
 import java.util.List;
 
+/**
+ * 管理员单品库存编辑界面。
+ * 使用 GUI 局部草稿状态（不直接改写共享内存 ShopItem）：
+ * - 相对增减（+1/+10/+64/-1/-10）保存时通过原子 SQL {@code stock = GREATEST(0, stock + delta)} 落库，
+ *   不覆盖编辑期间其他子服的实时成交；
+ * - 设为无限(-1) / 清空(0) 保存时走显式绝对写库；
+ * - 点击“返回”放弃修改时不对内存或数据库造成任何副作用。
+ */
 public class ShopItemEditGUI extends AbstractGUI {
 
     private final ShopItem shopItem;
+    private boolean absoluteOverride = false;
+    private int absoluteStock = 0;
+    private int pendingDelta = 0;
+    private boolean saving = false;
 
     public ShopItemEditGUI(FoliaShopPlugin plugin, Player player, ShopItem shopItem) {
         super(plugin, player, "§c编辑: " + shopItem.getId(), 27);
@@ -23,7 +36,6 @@ public class ShopItemEditGUI extends AbstractGUI {
     protected void initialize() {
         fillBorder();
 
-        // 物品信息展示
         ItemStack infoItem = shopItem.getDisplayItem();
         if (infoItem == null) {
             infoItem = createDecorItem("empty", Material.BARRIER);
@@ -31,62 +43,55 @@ public class ShopItemEditGUI extends AbstractGUI {
         infoItem = infoItem.clone();
         ItemUtil.setDisplayName(infoItem, "§e§l" + shopItem.getId());
         List<String> lore = new ArrayList<>();
-        lore.add("§7当前库存: " + getStockDisplay());
+        lore.add("§7当前预览库存: " + getStockDisplay());
+        if (!absoluteOverride && pendingDelta != 0) {
+            lore.add("§7待提交增量: " + (pendingDelta > 0 ? "§a+" + pendingDelta : "§c" + pendingDelta));
+        } else if (absoluteOverride) {
+            lore.add("§7待提交模式: §e绝对设置");
+        }
         lore.add("§7购买价格: §e" + plugin.getShopConfig().formatCurrency(shopItem.getBuyPrice()));
         lore.add("§7出售价格: §e" + plugin.getShopConfig().formatCurrency(shopItem.getSellPrice()));
         ItemUtil.setLore(infoItem, lore);
         setItem(4, infoItem);
 
-        // 设置为无限库存
         ItemStack unlimitedBtn = createDecorItem("unlimited", Material.NETHER_STAR);
         ItemUtil.setDisplayName(unlimitedBtn, "§a§l设置为无限库存");
-        ItemUtil.setLore(unlimitedBtn, List.of("§7点击将库存设置为无限(-1)"));
-        setItem(10, unlimitedBtn, p -> setStock(-1));
+        ItemUtil.setLore(unlimitedBtn, List.of("§7点击将库存设置为无限(-1)", "§7需点击保存生效"));
+        setItem(10, unlimitedBtn, p -> setDraftAbsolute(-1));
 
-        // 库存 -10
         ItemStack minus10Btn = createDecorItem("decrease", Material.RED_WOOL);
         ItemUtil.setDisplayName(minus10Btn, "§c§l-10");
         ItemUtil.setLore(minus10Btn, List.of("§7减少10个库存"));
-        setItem(11, minus10Btn, p -> changeStock(-10));
+        setItem(11, minus10Btn, p -> adjustDraft(-10));
 
-        // 库存 -1
         ItemStack minus1Btn = createDecorItem("decrease", Material.RED_WOOL);
         ItemUtil.setDisplayName(minus1Btn, "§c§l-1");
         ItemUtil.setLore(minus1Btn, List.of("§7减少1个库存"));
-        setItem(12, minus1Btn, p -> changeStock(-1));
+        setItem(12, minus1Btn, p -> adjustDraft(-1));
 
-        // 库存 +1
         ItemStack plus1Btn = createDecorItem("increase", Material.LIME_WOOL);
         ItemUtil.setDisplayName(plus1Btn, "§a§l+1");
         ItemUtil.setLore(plus1Btn, List.of("§7增加1个库存"));
-        setItem(14, plus1Btn, p -> changeStock(1));
+        setItem(14, plus1Btn, p -> adjustDraft(1));
 
-        // 库存 +10
         ItemStack plus10Btn = createDecorItem("increase", Material.LIME_WOOL);
         ItemUtil.setDisplayName(plus10Btn, "§a§l+10");
         ItemUtil.setLore(plus10Btn, List.of("§7增加10个库存"));
-        setItem(15, plus10Btn, p -> changeStock(10));
+        setItem(15, plus10Btn, p -> adjustDraft(10));
 
-        // 库存 +64
         ItemStack plus64Btn = createDecorItem("increase", Material.LIME_WOOL);
         ItemUtil.setDisplayName(plus64Btn, "§a§l+64");
         ItemUtil.setLore(plus64Btn, List.of("§7增加64个库存"));
-        setItem(16, plus64Btn, p -> changeStock(64));
+        setItem(16, plus64Btn, p -> adjustDraft(64));
 
-        // 清空库存按钮
         ItemStack clearStockBtn = createDecorItem("clear-stock", Material.BARRIER);
         ItemUtil.setDisplayName(clearStockBtn, "§c§l清空库存");
         ItemUtil.setLore(clearStockBtn, List.of(
-            "§7点击将库存设置为 0",
-            "§c警告: 此操作不可撤销！"
+            "§7点击将库存草稿设为 0",
+            "§7点击保存后写入数据库"
         ));
-        setItem(21, clearStockBtn, p -> {
-            shopItem.setStock(0);
-            player.sendMessage("§c已清空 §e" + shopItem.getId() + " §c的库存");
-            initialize(); // 刷新界面
-        });
+        setItem(21, clearStockBtn, p -> setDraftAbsolute(0));
 
-        // 从配置文件重置按钮
         ItemStack resetBtn = createDecorItem("reset", Material.BOOK);
         ItemUtil.setDisplayName(resetBtn, "§b§l从配置文件重置");
         ItemUtil.setLore(resetBtn, List.of(
@@ -99,13 +104,11 @@ public class ShopItemEditGUI extends AbstractGUI {
             boolean success = plugin.getShopManager().resetItemFromConfig(shopItem.getId());
             if (success) {
                 player.sendMessage("§a已从配置文件重置 §e" + shopItem.getId());
-                // 重新获取刷新后的物品
                 ShopItem refreshedItem = plugin.getShopManager().getItem(shopItem.getId());
+                p.closeInventory();
                 if (refreshedItem != null) {
-                    p.closeInventory();
                     new ShopItemEditGUI(plugin, p, refreshedItem).open();
                 } else {
-                    p.closeInventory();
                     new ShopAdminGUI(plugin, p).open();
                 }
             } else {
@@ -113,7 +116,6 @@ public class ShopItemEditGUI extends AbstractGUI {
             }
         });
 
-        // 删除物品按钮
         ItemStack deleteBtn = createDecorItem("delete", Material.TNT);
         ItemUtil.setDisplayName(deleteBtn, "§4§l删除物品");
         ItemUtil.setLore(deleteBtn, List.of(
@@ -122,56 +124,96 @@ public class ShopItemEditGUI extends AbstractGUI {
             "§c§l危险操作！此操作不可撤销！",
             "§7该物品将从商店中完全移除"
         ));
-        setItem(23, deleteBtn, p -> {
-            // 打开确认界面
-            new ConfirmDeleteGUI(plugin, p, shopItem, () -> {
-                plugin.getShopManager().deleteItem(shopItem.getId());
-                player.sendMessage("§c已删除商店物品 §e" + shopItem.getId());
-                p.closeInventory();
-                new ShopAdminGUI(plugin, p).open();
-            }).open();
-        });
+        setItem(23, deleteBtn, p -> new ConfirmDeleteGUI(plugin, p, shopItem, () -> {
+            plugin.getShopManager().deleteItem(shopItem.getId());
+            player.sendMessage("§c已删除商店物品 §e" + shopItem.getId());
+            p.closeInventory();
+            new ShopAdminGUI(plugin, p).open();
+        }).open());
 
-        // 保存按钮
         ItemStack saveBtn = createDecorItem("save", Material.EMERALD_BLOCK);
         ItemUtil.setDisplayName(saveBtn, "§a§l保存并返回");
-        ItemUtil.setLore(saveBtn, List.of("§7当前库存: " + getStockDisplay()));
-        setItem(25, saveBtn, p -> {
-            plugin.getShopManager().updateItemStock(shopItem.getId(), shopItem.getStock(), success -> {
-                if (success) {
-                    player.sendMessage("§a已保存 §e" + shopItem.getId() + " §a的库存设置: " + getStockDisplay());
-                    p.closeInventory();
-                    new ShopAdminGUI(plugin, p).open();
-                } else {
-                    player.sendMessage("§c保存 §e" + shopItem.getId() + " §c的库存失败，请重试！");
-                }
-            });
-        });
+        ItemUtil.setLore(saveBtn, List.of("§7保存后库存: " + getStockDisplay()));
+        setItem(25, saveBtn, this::handleSave);
 
-        // 返回按钮（不保存）
         addBackButton(18, () -> new ShopAdminGUI(plugin, player).open());
     }
 
+    private void handleSave(Player p) {
+        if (saving) return;
+        if (!absoluteOverride && pendingDelta == 0) {
+            p.closeInventory();
+            new ShopAdminGUI(plugin, p).open();
+            return;
+        }
+        saving = true;
+        if (absoluteOverride) {
+            int target = absoluteStock;
+            plugin.getShopManager().updateItemStock(shopItem.getId(), target, success ->
+                    FoliaSchedulerUtil.runOnPlayer(plugin, p, () -> {
+                        saving = false;
+                        if (success) {
+                            p.sendMessage("§a已保存 §e" + shopItem.getId() + " §a的库存设置: " + formatStock(target));
+                            p.closeInventory();
+                            new ShopAdminGUI(plugin, p).open();
+                        } else {
+                            p.sendMessage("§c保存 §e" + shopItem.getId() + " §c的库存失败，请重试！");
+                        }
+                    }));
+        } else {
+            int delta = pendingDelta;
+            plugin.getShopManager().adjustItemStock(shopItem.getId(), delta, updatedStock ->
+                    FoliaSchedulerUtil.runOnPlayer(plugin, p, () -> {
+                        saving = false;
+                        if (updatedStock != null) {
+                            p.sendMessage("§a已原子调整 §e" + shopItem.getId() + " §a库存(" + (delta > 0 ? "+" + delta : delta) + ")，当前库存: " + formatStock(updatedStock));
+                            p.closeInventory();
+                            new ShopAdminGUI(plugin, p).open();
+                        } else {
+                            p.sendMessage("§c保存 §e" + shopItem.getId() + " §c的库存失败，请重试！");
+                        }
+                    }));
+        }
+    }
+
+    private int getPreviewStock() {
+        if (absoluteOverride) {
+            return absoluteStock;
+        }
+        int base = shopItem.getStock();
+        if (base < 0) {
+            return pendingDelta == 0 ? -1 : Math.max(0, pendingDelta);
+        }
+        return Math.max(0, base + pendingDelta);
+    }
+
     private String getStockDisplay() {
-        if (shopItem.hasUnlimitedStock()) {
-            return "§a无限";
-        }
-        return "§e" + shopItem.getStock();
+        return formatStock(getPreviewStock());
     }
 
-    private void changeStock(int delta) {
-        int currentStock = shopItem.getStock();
-        if (currentStock < 0) {
-            // 无限库存变为有限
-            currentStock = 0;
-        }
-        int newStock = Math.max(0, currentStock + delta);
-        shopItem.setStock(newStock);
-        initialize(); // 刷新界面
+    private String formatStock(int stock) {
+        return stock < 0 ? "§a无限" : "§e" + stock;
     }
 
-    private void setStock(int stock) {
-        shopItem.setStock(stock);
-        initialize(); // 刷新界面
+    private void adjustDraft(int delta) {
+        if (absoluteOverride) {
+            int base = absoluteStock < 0 ? 0 : absoluteStock;
+            absoluteStock = Math.max(0, base + delta);
+        } else if (shopItem.getStock() < 0) {
+            absoluteOverride = true;
+            absoluteStock = Math.max(0, delta);
+            pendingDelta = 0;
+        } else {
+            int nextPreview = Math.max(0, shopItem.getStock() + pendingDelta + delta);
+            pendingDelta = nextPreview - shopItem.getStock();
+        }
+        initialize();
+    }
+
+    private void setDraftAbsolute(int stock) {
+        absoluteOverride = true;
+        absoluteStock = stock;
+        pendingDelta = 0;
+        initialize();
     }
 }

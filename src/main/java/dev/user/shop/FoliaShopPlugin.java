@@ -25,6 +25,7 @@ import dev.user.shop.listener.GlobalShopJoinListener;
 import dev.user.shop.listener.GUIListener;
 import dev.user.shop.shop.ShopManager;
 import dev.user.shop.globalshop.GlobalShopManager;
+import dev.user.shop.util.PlayerActionExecutor;
 import org.bukkit.plugin.java.JavaPlugin;
 
 public class FoliaShopPlugin extends JavaPlugin {
@@ -34,6 +35,7 @@ public class FoliaShopPlugin extends JavaPlugin {
     private ShopConfig shopConfig;
     private DatabaseManager databaseManager;
     private DatabaseQueue databaseQueue;
+    private PlayerActionExecutor playerActionExecutor;
     private EconomyManager economyManager;
     private PlayerPointsManager playerPointsManager;
     private AiyatsbusEnchantManager aiyatsbusEnchantManager;
@@ -84,8 +86,10 @@ public class FoliaShopPlugin extends JavaPlugin {
         getLogger().warning("这不会影响抽奖逻辑，仅影响概率显示");
         getLogger().warning("============================================");
 
-        // 初始化数据库队列
+        // 初始化数据库队列与按玩家 UUID 串行的并发执行器
         this.databaseQueue = new DatabaseQueue(this);
+        int playerWorkers = Math.min(4, Math.max(2, shopConfig.getMysqlPoolSize() / 2));
+        this.playerActionExecutor = new PlayerActionExecutor(this, playerWorkers);
 
         // 初始化经济系统
         this.economyManager = new EconomyManager(this);
@@ -159,7 +163,7 @@ public class FoliaShopPlugin extends JavaPlugin {
             exchangeSessionManager.shutdown();
         }
 
-        // 关闭全球商店管理器
+        // 关闭全球商店管理器（取消定时任务、退回进行中的上架会话到待领取）
         if (globalShopManager != null) {
             globalShopManager.shutdown();
         }
@@ -169,12 +173,17 @@ public class FoliaShopPlugin extends JavaPlugin {
             purchaseManager.shutdown();
         }
 
-        // 关闭经济队列（等待所有任务完成）
+        // 关闭经济管理器
         if (economyManager != null) {
             economyManager.shutdown();
         }
 
-        // 关闭数据库队列（等待所有任务完成）
+        // 关闭按玩家串行的统一工作池（等待所有在途交易/退款/领收益完成）
+        if (playerActionExecutor != null) {
+            playerActionExecutor.shutdown();
+        }
+
+        // 关闭数据库队列（等待所有日志与离线待领取写入完成）
         if (databaseQueue != null) {
             databaseQueue.shutdown();
         }
@@ -245,6 +254,10 @@ public class FoliaShopPlugin extends JavaPlugin {
 
     public DatabaseQueue getDatabaseQueue() {
         return databaseQueue;
+    }
+
+    public PlayerActionExecutor getPlayerActionExecutor() {
+        return playerActionExecutor;
     }
 
     public EconomyManager getEconomyManager() {

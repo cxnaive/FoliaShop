@@ -1,32 +1,28 @@
 package dev.user.shop.economy;
 
 import dev.user.shop.FoliaShopPlugin;
+import dev.user.shop.util.FoliaSchedulerUtil;
 import me.yic.xconomy.api.XConomyAPI;
 import org.bukkit.entity.Player;
 
 import java.math.BigDecimal;
-import java.util.concurrent.*;
+import java.util.UUID;
 import java.util.function.Consumer;
 
+/**
+ * 经济系统管理器（封装 XConomyAPI）。
+ * <p>
+ * 所有异步经济操作统一委托给 {@link dev.user.shop.util.PlayerActionExecutor} 按玩家 UUID 串行执行，
+ * 回调派发至玩家实体区域线程（离线/retired 时仍调用回调以确保调用方能够执行退款/清理逻辑）。
+ */
 public class EconomyManager {
 
     private final FoliaShopPlugin plugin;
     private XConomyAPI xconomyAPI;
     private boolean enabled = false;
 
-    // 异步任务队列
-    private final BlockingQueue<EconomyTask<?>> taskQueue;
-    private final ExecutorService executor;
-    private volatile boolean running = true;
-
     public EconomyManager(FoliaShopPlugin plugin) {
         this.plugin = plugin;
-        this.taskQueue = new LinkedBlockingQueue<>();
-        this.executor = Executors.newSingleThreadExecutor(r -> {
-            Thread t = new Thread(r, "FoliaShop-Economy-Queue");
-            t.setDaemon(true);
-            return t;
-        });
     }
 
     public void init() {
@@ -34,102 +30,49 @@ public class EconomyManager {
             xconomyAPI = new XConomyAPI();
             enabled = true;
             plugin.getLogger().info("已连接到 XConomy 经济系统");
-            startProcessing();
         } catch (Exception e) {
             plugin.getLogger().severe("XConomy 加载失败: " + e.getMessage());
             plugin.getServer().getPluginManager().disablePlugin(plugin);
         }
     }
 
-    private void startProcessing() {
-        executor.submit(() -> {
-            while (running || !taskQueue.isEmpty()) {
-                try {
-                    EconomyTask<?> task = taskQueue.poll(100, TimeUnit.MILLISECONDS);
-                    if (task != null) {
-                        processTask(task);
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
-            }
-        });
-    }
-
-    @SuppressWarnings("unchecked")
-    private <T> void processTask(EconomyTask<T> task) {
-        try {
-            T result;
-            switch (task.getType()) {
-                case GET_BALANCE -> result = (T) Double.valueOf(getBalanceSync((Player) task.getPlayer()));
-                case HAS_ENOUGH -> result = (T) Boolean.valueOf(hasEnoughSync((Player) task.getPlayer(), (Double) task.getAmount()));
-                case WITHDRAW -> result = (T) Boolean.valueOf(withdrawSync((Player) task.getPlayer(), (Double) task.getAmount()));
-                case DEPOSIT -> result = (T) Boolean.valueOf(depositSync((Player) task.getPlayer(), (Double) task.getAmount()));
-                default -> throw new IllegalStateException("未知任务类型: " + task.getType());
-            }
-
-            // 回调到主线程
-            if (task.getCallback() != null) {
-                plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
-                    try {
-                        ((Consumer<T>) task.getCallback()).accept(result);
-                    } catch (Exception e) {
-                        plugin.getLogger().warning("经济操作回调执行失败: " + e.getMessage());
-                    }
-                });
-            }
-        } catch (Exception e) {
-            plugin.getLogger().warning("经济操作失败 [" + task.getType() + "]: " + e.getMessage());
-
-            if (task.getErrorCallback() != null) {
-                plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
-                    task.getErrorCallback().accept(e);
-                });
-            }
-        }
-    }
-
     public void shutdown() {
-        running = false;
-        executor.shutdown();
-        try {
-            if (!executor.awaitTermination(10, TimeUnit.SECONDS)) {
-                executor.shutdownNow();
-            }
-        } catch (InterruptedException e) {
-            executor.shutdownNow();
-        }
+        // 异步执行器已统一由 FoliaShopPlugin 管理的 PlayerActionExecutor 生命周期托管
     }
 
     public boolean isEnabled() {
         return enabled;
     }
 
-    // ==================== 同步方法（直接调用，供异步线程内部使用） ====================
+    public XConomyAPI getAPI() {
+        return xconomyAPI;
+    }
 
-    private double getBalanceSync(Player player) {
-        if (!enabled) return 0;
+    // ==================== 同步方法（供 PlayerActionExecutor 工作线程直接调用） ====================
+
+    public double getBalance(UUID playerUuid) {
+        if (!enabled || xconomyAPI == null || playerUuid == null) return 0;
         try {
-            BigDecimal bal = xconomyAPI.getPlayerData(player.getUniqueId()).getBalance();
-            return bal.doubleValue();
+            var data = xconomyAPI.getPlayerData(playerUuid);
+            return data != null && data.getBalance() != null ? data.getBalance().doubleValue() : 0;
         } catch (Exception e) {
             plugin.getLogger().warning("获取余额失败: " + e.getMessage());
             return 0;
         }
     }
 
-    private boolean withdrawSync(Player player, double amount) {
-        if (!enabled) return false;
-        if (amount <= 0) return true;
+    public boolean withdraw(UUID playerUuid, String playerName, double amount) {
+        if (!enabled || xconomyAPI == null || playerUuid == null) return false;
+        if (!Double.isFinite(amount) || amount < 0) return false;
+        if (amount == 0) return true;
         try {
-            BigDecimal bal = xconomyAPI.getPlayerData(player.getUniqueId()).getBalance();
+            BigDecimal bal = BigDecimal.valueOf(getBalance(playerUuid));
             if (bal.compareTo(BigDecimal.valueOf(amount)) < 0) {
                 return false;
             }
             int result = xconomyAPI.changePlayerBalance(
-                player.getUniqueId(),
-                player.getName(),
+                playerUuid,
+                playerName,
                 BigDecimal.valueOf(amount),
                 false
             );
@@ -140,13 +83,14 @@ public class EconomyManager {
         }
     }
 
-    private boolean depositSync(Player player, double amount) {
-        if (!enabled) return false;
-        if (amount <= 0) return true;
+    public boolean deposit(UUID playerUuid, String playerName, double amount) {
+        if (!enabled || xconomyAPI == null || playerUuid == null) return false;
+        if (!Double.isFinite(amount) || amount < 0) return false;
+        if (amount == 0) return true;
         try {
             int result = xconomyAPI.changePlayerBalance(
-                player.getUniqueId(),
-                player.getName(),
+                playerUuid,
+                playerName,
                 BigDecimal.valueOf(amount),
                 true
             );
@@ -157,37 +101,31 @@ public class EconomyManager {
         }
     }
 
-    private boolean hasEnoughSync(Player player, double amount) {
-        if (!enabled || amount <= 0) return true;
-        return getBalanceSync(player) >= amount;
-    }
-
-    // ==================== 同步方法（供主线程直接调用） ====================
-
     public double getBalance(Player player) {
-        return getBalanceSync(player);
+        return player == null ? 0 : getBalance(player.getUniqueId());
     }
 
     public boolean withdraw(Player player, double amount) {
-        return withdrawSync(player, amount);
+        return player != null && withdraw(player.getUniqueId(), player.getName(), amount);
     }
 
     public boolean deposit(Player player, double amount) {
-        return depositSync(player, amount);
+        return player != null && deposit(player.getUniqueId(), player.getName(), amount);
     }
 
     public boolean hasEnough(Player player, double amount) {
-        return hasEnoughSync(player, amount);
+        if (!enabled || amount <= 0) return true;
+        return player != null && getBalance(player.getUniqueId()) >= amount;
     }
 
-    // ==================== 异步方法（提交到队列，通过回调返回结果） ====================
+    // ==================== 异步方法（按玩家 UUID 串行，回调至玩家区域线程） ====================
 
     public void getBalanceAsync(Player player, Consumer<Double> callback) {
         getBalanceAsync(player, callback, null);
     }
 
     public void getBalanceAsync(Player player, Consumer<Double> callback, Consumer<Exception> errorCallback) {
-        submitTask(TaskType.GET_BALANCE, player, 0, callback, errorCallback);
+        submitPlayerTask("GET_BALANCE", player, () -> getBalance(player.getUniqueId()), callback, errorCallback);
     }
 
     public void withdrawAsync(Player player, double amount, Consumer<Boolean> callback) {
@@ -195,7 +133,9 @@ public class EconomyManager {
     }
 
     public void withdrawAsync(Player player, double amount, Consumer<Boolean> callback, Consumer<Exception> errorCallback) {
-        submitTask(TaskType.WITHDRAW, player, amount, callback, errorCallback);
+        UUID uuid = player.getUniqueId();
+        String name = player.getName();
+        submitPlayerTask("WITHDRAW", player, () -> withdraw(uuid, name, amount), callback, errorCallback);
     }
 
     public void depositAsync(Player player, double amount, Consumer<Boolean> callback) {
@@ -203,7 +143,9 @@ public class EconomyManager {
     }
 
     public void depositAsync(Player player, double amount, Consumer<Boolean> callback, Consumer<Exception> errorCallback) {
-        submitTask(TaskType.DEPOSIT, player, amount, callback, errorCallback);
+        UUID uuid = player.getUniqueId();
+        String name = player.getName();
+        submitPlayerTask("DEPOSIT", player, () -> deposit(uuid, name, amount), callback, errorCallback);
     }
 
     public void hasEnoughAsync(Player player, double amount, Consumer<Boolean> callback) {
@@ -211,24 +153,37 @@ public class EconomyManager {
     }
 
     public void hasEnoughAsync(Player player, double amount, Consumer<Boolean> callback, Consumer<Exception> errorCallback) {
-        submitTask(TaskType.HAS_ENOUGH, player, amount, callback, errorCallback);
+        UUID uuid = player.getUniqueId();
+        submitPlayerTask("HAS_ENOUGH", player, () -> !enabled || amount <= 0 || getBalance(uuid) >= amount, callback, errorCallback);
     }
 
-    // ==================== 内部辅助方法 ====================
-
-    @SuppressWarnings("unchecked")
-    private <T> void submitTask(TaskType type, Player player, double amount, Consumer<T> callback, Consumer<Exception> errorCallback) {
-        if (!running) {
-            plugin.getLogger().warning("经济队列已关闭，无法提交任务: " + type);
-            return;
-        }
-
-        EconomyTask<T> task = new EconomyTask<>(type, player, amount, callback, errorCallback);
-        try {
-            taskQueue.offer(task, 5, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            plugin.getLogger().warning("提交经济任务被中断: " + type);
+    private <T> void submitPlayerTask(String name, Player player, java.util.function.Supplier<T> op,
+                                      Consumer<T> callback, Consumer<Exception> errorCallback) {
+        UUID uuid = player.getUniqueId();
+        boolean accepted = plugin.getPlayerActionExecutor().submit(uuid, "economy:" + name, () -> {
+            try {
+                T result = op.get();
+                if (callback != null) {
+                    Runnable deliver = () -> {
+                        try {
+                            callback.accept(result);
+                        } catch (Exception e) {
+                            plugin.getLogger().warning("经济操作回调执行失败: " + e.getMessage());
+                        }
+                    };
+                    // 在线时切至玩家实体区域线程；已离线/retired 时仍在工作线程触发回调，保证调用方退款/清理逻辑不丢
+                    FoliaSchedulerUtil.runOnPlayer(plugin, player, deliver, deliver);
+                }
+            } catch (Exception e) {
+                plugin.getLogger().warning("经济操作失败 [" + name + "]: " + e.getMessage());
+                if (errorCallback != null) {
+                    Runnable deliverErr = () -> errorCallback.accept(e);
+                    FoliaSchedulerUtil.runOnPlayer(plugin, player, deliverErr, deliverErr);
+                }
+            }
+        });
+        if (!accepted && errorCallback != null) {
+            errorCallback.accept(new IllegalStateException("经济执行器已关闭"));
         }
     }
 
@@ -237,36 +192,5 @@ public class EconomyManager {
      */
     public String format(double amount) {
         return plugin.getShopConfig().formatCurrency(amount);
-    }
-
-    // ==================== 内部类和枚举 ====================
-
-    private enum TaskType {
-        GET_BALANCE,
-        HAS_ENOUGH,
-        WITHDRAW,
-        DEPOSIT
-    }
-
-    private static class EconomyTask<T> {
-        private final TaskType type;
-        private final Player player;
-        private final double amount;
-        private final Consumer<T> callback;
-        private final Consumer<Exception> errorCallback;
-
-        public EconomyTask(TaskType type, Player player, double amount, Consumer<T> callback, Consumer<Exception> errorCallback) {
-            this.type = type;
-            this.player = player;
-            this.amount = amount;
-            this.callback = callback;
-            this.errorCallback = errorCallback;
-        }
-
-        public TaskType getType() { return type; }
-        public Player getPlayer() { return player; }
-        public double getAmount() { return amount; }
-        public Consumer<T> getCallback() { return callback; }
-        public Consumer<Exception> getErrorCallback() { return errorCallback; }
     }
 }

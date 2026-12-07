@@ -1,14 +1,24 @@
 package dev.user.shop.listener;
 
+import dev.user.shop.gui.GUIManager;
 import dev.user.shop.gui.GachaMachineGUI;
+import dev.user.shop.gui.GlobalShopSubmitGUI;
 import dev.user.shop.gui.SellGUI;
 import dev.user.shop.gui.ShopItemsGUI;
+import dev.user.shop.gui.TargetedBookMachineGUI;
+import org.bukkit.Material;
 import org.bukkit.entity.Player;
 import org.bukkit.event.inventory.ClickType;
 import org.bukkit.event.inventory.InventoryClickEvent;
+import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.inventory.Inventory;
+import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.PlayerInventory;
 import org.junit.jupiter.api.Test;
+
+import java.util.HashMap;
+import java.util.List;
+import java.util.UUID;
 
 import static org.mockito.Mockito.*;
 
@@ -81,6 +91,74 @@ class GUIListenerTest {
 
         verify(event).setCancelled(true);
         verify(event).getCurrentItem();
+    }
+
+    @Test
+    void closingSellGuiClearsSlotsAndReturnsItemsSynchronouslyWithoutDelay() {
+        UUID playerId = UUID.randomUUID();
+        SellGUI gui = mock(SellGUI.class);
+        ItemStack stack = mock(ItemStack.class);
+        Material mat = mock(Material.class);
+        when(mat.isItem()).thenReturn(true);
+        when(stack.getType()).thenReturn(mat);
+        when(player.getUniqueId()).thenReturn(playerId);
+        when(player.getInventory()).thenReturn(bottom);
+        when(bottom.addItem(stack)).thenReturn(new HashMap<>());
+        when(gui.getInventory()).thenReturn(top);
+        when(gui.getSellSlots()).thenReturn(List.of(10));
+        when(top.getItem(10)).thenReturn(stack, (ItemStack) null);
+
+        GUIManager.registerGUI(playerId, gui);
+        InventoryCloseEvent closeEvent = mock(InventoryCloseEvent.class);
+        when(closeEvent.getPlayer()).thenReturn(player);
+
+        listener.onInventoryClose(closeEvent);
+        // 二次关闭不可重复退物
+        listener.onInventoryClose(closeEvent);
+
+        verify(top).setItem(10, null);
+        verify(bottom, times(1)).addItem(stack);
+        verify(player, never()).getScheduler();
+    }
+
+    @Test
+    void closingGlobalShopSubmitAndTargetedBookGuisClearSlotsSynchronously() {
+        UUID p1 = UUID.randomUUID();
+        GlobalShopSubmitGUI submitGui = mock(GlobalShopSubmitGUI.class);
+        ItemStack stack1 = mock(ItemStack.class);
+        Material mat = mock(Material.class);
+        when(mat.isItem()).thenReturn(true);
+        when(stack1.getType()).thenReturn(mat);
+        when(player.getUniqueId()).thenReturn(p1);
+        when(player.getInventory()).thenReturn(bottom);
+        when(bottom.addItem(stack1)).thenReturn(new HashMap<>());
+        when(submitGui.getInventory()).thenReturn(top);
+        when(submitGui.getSubmitSlots()).thenReturn(List.of(11));
+        when(top.getItem(11)).thenReturn(stack1, (ItemStack) null);
+
+        GUIManager.registerGUI(p1, submitGui);
+        InventoryCloseEvent closeEvent = mock(InventoryCloseEvent.class);
+        when(closeEvent.getPlayer()).thenReturn(player);
+        listener.onInventoryClose(closeEvent);
+
+        verify(top).setItem(11, null);
+        verify(bottom, times(1)).addItem(stack1);
+
+        UUID p2 = UUID.randomUUID();
+        TargetedBookMachineGUI bookGui = mock(TargetedBookMachineGUI.class);
+        ItemStack stack2 = mock(ItemStack.class);
+        when(stack2.getType()).thenReturn(mat);
+        when(player.getUniqueId()).thenReturn(p2);
+        when(bottom.addItem(stack2)).thenReturn(new HashMap<>());
+        when(bookGui.getInventory()).thenReturn(top);
+        when(top.getItem(TargetedBookMachineGUI.INPUT_SLOT)).thenReturn(stack2, (ItemStack) null);
+
+        GUIManager.registerGUI(p2, bookGui);
+        listener.onInventoryClose(closeEvent);
+
+        verify(top).setItem(TargetedBookMachineGUI.INPUT_SLOT, null);
+        verify(bottom, times(1)).addItem(stack2);
+        verify(player, never()).getScheduler();
     }
 
     private InventoryClickEvent click(Inventory clicked, int rawSlot, int localSlot, ClickType clickType) {

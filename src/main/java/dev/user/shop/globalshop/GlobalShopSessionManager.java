@@ -1,17 +1,18 @@
 package dev.user.shop.globalshop;
 
 import dev.user.shop.FoliaShopPlugin;
+import dev.user.shop.util.PlayerDeliveryUtil;
 import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
-import org.bukkit.Bukkit;
-import org.bukkit.entity.Player;
 
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
+import org.bukkit.entity.Player;
 
 /**
- * 全球商店上架会话管理器
- * 管理玩家聊天价格输入的会话，30s 超时自动退回物品
+ * 全球商店上架会话管理器。
+ * 管理玩家聊天价格输入的会话，30s 超时、覆盖旧会话、玩家退出或插件关闭时均确保物品安全退回（绝不吞物）。
  */
 public class GlobalShopSessionManager {
 
@@ -19,11 +20,33 @@ public class GlobalShopSessionManager {
 
     private final FoliaShopPlugin plugin;
     private final Map<UUID, GlobalShopSession> sessions = new ConcurrentHashMap<>();
+    private final Consumer<GlobalShopSession> timeoutReturnHandler;
+    private final Consumer<GlobalShopSession> overrideReturnHandler;
+    private final Consumer<GlobalShopSession> shutdownReturnHandler;
     private ScheduledTask timeoutTask;
 
     public GlobalShopSessionManager(FoliaShopPlugin plugin) {
         this.plugin = plugin;
+        this.timeoutReturnHandler = session -> returnSessionItem(session, "§c上架操作超时，物品已退回到你的背包");
+        this.overrideReturnHandler = session -> returnSessionItem(session, "§e已开启新上架，旧物品已退回到你的背包");
+        this.shutdownReturnHandler = session -> PlayerDeliveryUtil.storeInMailbox(
+                plugin, session.getPlayerUuid(), session.getItemData(),
+                session.getItemKey(), session.getItemDisplayName(),
+                session.getAmount(), PlayerDeliveryUtil.REASON_RETURN, null
+        );
         startTimeoutChecker();
+    }
+
+    /**
+     * 供单元测试使用的包级构造器（不依赖 Bukkit 调度器）。
+     */
+    GlobalShopSessionManager(Consumer<GlobalShopSession> timeoutReturnHandler,
+                             Consumer<GlobalShopSession> overrideReturnHandler,
+                             Consumer<GlobalShopSession> shutdownReturnHandler) {
+        this.plugin = null;
+        this.timeoutReturnHandler = timeoutReturnHandler;
+        this.overrideReturnHandler = overrideReturnHandler;
+        this.shutdownReturnHandler = shutdownReturnHandler;
     }
 
     private void startTimeoutChecker() {
@@ -42,62 +65,56 @@ public class GlobalShopSessionManager {
     }
 
     private void handleTimeout(GlobalShopSession session) {
-        // 取出物品数据并标记消费，防止重复退回
         if (!session.markConsumed()) return;
+        timeoutReturnHandler.accept(session);
+    }
 
-        Player player = Bukkit.getPlayer(session.getPlayerUuid());
-        if (player == null || !player.isOnline()) {
-            // 玩家离线：物品直接存入待领取（防丢）
-            plugin.getGlobalShopManager().createReturnEntryForOffline(
-                    session.getPlayerUuid(), session.getItemData(), null, null, session.getAmount());
+    private void returnSessionItem(GlobalShopSession session, String onlineMessage) {
+        if (plugin == null) return;
+        if (!plugin.isEnabled()) {
+            // 插件禁用阶段不再依赖实体调度器，直接持久化至待领取邮箱
+            shutdownReturnHandler.accept(session);
             return;
         }
-        plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
-            if (!player.isOnline()) {
-                // 调度执行期间玩家已下线：物品存入待领取（防丢）
-                plugin.getGlobalShopManager().createReturnEntryForOffline(
-                        session.getPlayerUuid(), session.getItemData(), null, null, session.getAmount());
-                return;
-            }
-            // 退回物品到玩家背包
-            org.bukkit.inventory.ItemStack item = dev.user.shop.util.ItemDataUtil.deserializeItem(session.getItemData());
-            if (item == null) {
-                // 反序列化失败：保留原始数据存入待领取（防丢）
-                plugin.getGlobalShopManager().createReturnEntryForOffline(
-                        session.getPlayerUuid(), session.getItemData(), null, null, session.getAmount());
-                plugin.getLogger().warning("[全球商店] 会话超时退回物品反序列化失败，已存入待领取: " + session.getPlayerUuid());
-                return;
-            }
-            item.setAmount(session.getAmount());
-            java.util.Collection<org.bukkit.inventory.ItemStack> leftover = player.getInventory().addItem(item).values();
-            if (!leftover.isEmpty()) {
-                int leftoverCount = leftover.stream().mapToInt(org.bukkit.inventory.ItemStack::getAmount).sum();
-                if (leftoverCount > 0) {
-                    plugin.getGlobalShopManager().createReturnEntryForOffline(
-                            player.getUniqueId(), session.getItemData(), null, null, leftoverCount);
+        PlayerDeliveryUtil.deliverBytesOrStore(
+                plugin,
+                session.getPlayerUuid(),
+                session.getItemData(),
+                session.getItemKey(),
+                session.getItemDisplayName(),
+                session.getAmount(),
+                PlayerDeliveryUtil.REASON_RETURN,
+                null,
+                () -> {
+                    Player p = org.bukkit.Bukkit.getPlayer(session.getPlayerUuid());
+                    if (p != null && p.isOnline() && onlineMessage != null) {
+                        p.sendMessage(onlineMessage);
+                    }
                 }
-                plugin.getLogger().warning("[全球商店] 会话超时退回物品背包部分满，" + leftoverCount + "/" + session.getAmount() + " 存入待领取: " + player.getName());
-            }
-            player.sendMessage("§c上架操作超时，物品已退回到你的背包");
-        });
+        );
     }
 
     public void startSession(Player player, byte[] itemData, String itemKey,
                              String itemDisplayName, int amount) {
-        // 检查并退回旧会话的物品（防止覆盖丢失）
-        GlobalShopSession oldSession = sessions.get(player.getUniqueId());
+        startSession(player.getUniqueId(), itemData, itemKey, itemDisplayName, amount);
+    }
+
+    public void startSession(UUID playerUuid, byte[] itemData, String itemKey,
+                             String itemDisplayName, int amount) {
+        GlobalShopSession newSession = new GlobalShopSession(
+                playerUuid, itemData, itemKey, itemDisplayName, amount);
+        GlobalShopSession oldSession = sessions.put(playerUuid, newSession);
+        // 修复：此前先调用 oldSession.markConsumed() 又调用内部再次 markConsumed() 的 handleTimeout，导致旧物品 100% 被吞
         if (oldSession != null && oldSession.markConsumed()) {
-            handleTimeout(oldSession);
+            overrideReturnHandler.accept(oldSession);
         }
-        sessions.put(player.getUniqueId(), new GlobalShopSession(
-                player.getUniqueId(), itemData, itemKey, itemDisplayName, amount));
     }
 
     public GlobalShopSession getSession(UUID playerUuid) {
         GlobalShopSession session = sessions.get(playerUuid);
         if (session == null) return null;
         if (System.currentTimeMillis() - session.getCreateTime() > TIMEOUT_MILLIS) {
-            sessions.remove(playerUuid);
+            sessions.remove(playerUuid, session);
             handleTimeout(session);
             return null;
         }
@@ -116,9 +133,12 @@ public class GlobalShopSessionManager {
         if (timeoutTask != null) {
             timeoutTask.cancel();
         }
-        // 退回所有活跃会话的物品
+        // 关闭/重载期间直接持久化所有未消费会话到待领取邮箱，避免实体调度器失效导致丢物
         for (Map.Entry<UUID, GlobalShopSession> entry : sessions.entrySet()) {
-            handleTimeout(entry.getValue());
+            GlobalShopSession session = entry.getValue();
+            if (session.markConsumed()) {
+                shutdownReturnHandler.accept(session);
+            }
         }
         sessions.clear();
     }

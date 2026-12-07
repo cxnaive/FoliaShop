@@ -7,7 +7,9 @@ import dev.user.shop.gui.GUIManager;
 import dev.user.shop.gui.SellGUI;
 import dev.user.shop.gui.ShopItemsGUI;
 import dev.user.shop.gui.TargetedBookMachineGUI;
-import org.bukkit.Location;
+import dev.user.shop.util.ItemDataUtil;
+import dev.user.shop.util.ItemUtil;
+import dev.user.shop.util.PlayerDeliveryUtil;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
@@ -224,16 +226,23 @@ public class GUIListener implements Listener {
     }
 
     /**
-     * 将出售界面的物品返回给玩家
-     * 在 Folia 环境下需要在玩家所在区域线程执行
+     * 将出售界面的物品同步退回给玩家。
+     * InventoryCloseEvent 在 Folia 下已处于玩家所属实体区域线程，且先于断线/切服的背包保存执行：
+     * 立即清槽并同步归还背包，彻底消除 1-tick 延迟遇切服/断线 retired 导致的吞物，以及二次 close 重入刷物。
      */
     private void returnItemsToPlayer(Player player, SellGUI sellGUI) {
-        // 收集需要返回的物品
+        returnSlotsSynchronously(player, sellGUI.getInventory(), sellGUI.getSellSlots(),
+                PlayerDeliveryUtil.REASON_SHOP_SELL_RETURN);
+    }
+
+    private void returnSlotsSynchronously(Player player, Inventory guiInventory, Iterable<Integer> slots, String mailboxReason) {
         List<ItemStack> itemsToReturn = new ArrayList<>();
-        for (int slot : sellGUI.getSellSlots()) {
-            ItemStack item = sellGUI.getInventory().getItem(slot);
+        for (int slot : slots) {
+            ItemStack item = guiInventory.getItem(slot);
             if (item != null && item.getType().isItem()) {
                 itemsToReturn.add(item);
+                // 立即清空槽位，防止二次 close 事件重复收集导致刷物
+                guiInventory.setItem(slot, null);
             }
         }
 
@@ -241,17 +250,27 @@ public class GUIListener implements Listener {
             return;
         }
 
-        // 在玩家区域线程执行物品操作
-        player.getScheduler().execute(dev.user.shop.FoliaShopPlugin.getInstance(), () -> {
-            for (ItemStack item : itemsToReturn) {
-                java.util.HashMap<Integer, ItemStack> leftover = player.getInventory().addItem(item);
-                if (!leftover.isEmpty()) {
-                    for (ItemStack drop : leftover.values()) {
-                        player.getWorld().dropItemNaturally(player.getLocation(), drop);
+        for (ItemStack item : itemsToReturn) {
+            java.util.HashMap<Integer, ItemStack> leftover = player.getInventory().addItem(item);
+            if (!leftover.isEmpty()) {
+                for (ItemStack drop : leftover.values()) {
+                    if (plugin != null && !player.isOnline()) {
+                        try {
+                            ItemStack template = drop.clone();
+                            template.setAmount(1);
+                            byte[] bytes = ItemDataUtil.serializeItem(template);
+                            PlayerDeliveryUtil.storeInMailbox(
+                                    plugin, player.getUniqueId(), bytes,
+                                    ItemUtil.getItemKey(template), ItemUtil.getDisplayName(template),
+                                    drop.getAmount(), mailboxReason, null
+                            );
+                            continue;
+                        } catch (Throwable ignored) {}
                     }
+                    player.getWorld().dropItemNaturally(player.getLocation(), drop);
                 }
             }
-        }, null, 1L);
+        }
     }
 
     private void handleGlobalShopSubmitGUIClick(InventoryClickEvent event, Player player, GlobalShopSubmitGUI submitGUI) {
@@ -318,27 +337,8 @@ public class GUIListener implements Listener {
     }
 
     private void returnGlobalShopItemsToPlayer(Player player, GlobalShopSubmitGUI submitGUI) {
-        List<ItemStack> itemsToReturn = new ArrayList<>();
-        for (int slot : submitGUI.getSubmitSlots()) {
-            ItemStack item = submitGUI.getInventory().getItem(slot);
-            if (item != null && item.getType().isItem()) {
-                itemsToReturn.add(item);
-                submitGUI.getInventory().setItem(slot, null);  // 立即清空，防止二次 close 重复收集导致双倍退回
-            }
-        }
-
-        if (itemsToReturn.isEmpty()) return;
-
-        player.getScheduler().execute(dev.user.shop.FoliaShopPlugin.getInstance(), () -> {
-            for (ItemStack item : itemsToReturn) {
-                java.util.HashMap<Integer, ItemStack> leftover = player.getInventory().addItem(item);
-                if (!leftover.isEmpty()) {
-                    for (ItemStack drop : leftover.values()) {
-                        player.getWorld().dropItemNaturally(player.getLocation(), drop);
-                    }
-                }
-            }
-        }, null, 1L);
+        returnSlotsSynchronously(player, submitGUI.getInventory(), submitGUI.getSubmitSlots(),
+                PlayerDeliveryUtil.REASON_RETURN);
     }
 
     /**
@@ -402,19 +402,10 @@ public class GUIListener implements Listener {
     }
 
     /**
-     * 定向附魔书界面关闭时退回输入格的武器（Folia 下需在玩家区域线程执行）
+     * 定向附魔书界面关闭时同步清空输入格并退回武器（当前已在玩家区域线程）
      */
     private void returnTargetedBookInput(Player player, TargetedBookMachineGUI gui) {
-        ItemStack item = gui.getInventory().getItem(TargetedBookMachineGUI.INPUT_SLOT);
-        if (item == null || !item.getType().isItem()) return;
-
-        player.getScheduler().execute(dev.user.shop.FoliaShopPlugin.getInstance(), () -> {
-            java.util.HashMap<Integer, ItemStack> leftover = player.getInventory().addItem(item);
-            if (!leftover.isEmpty()) {
-                for (ItemStack drop : leftover.values()) {
-                    player.getWorld().dropItemNaturally(player.getLocation(), drop);
-                }
-            }
-        }, null, 1L);
+        returnSlotsSynchronously(player, gui.getInventory(), List.of(TargetedBookMachineGUI.INPUT_SLOT),
+                PlayerDeliveryUtil.REASON_RETURN);
     }
 }

@@ -3,6 +3,7 @@ package dev.user.shop.listener;
 import dev.user.shop.FoliaShopPlugin;
 import dev.user.shop.globalshop.GlobalShopSession;
 import dev.user.shop.globalshop.GlobalShopSessionManager;
+import dev.user.shop.util.PlayerDeliveryUtil;
 import io.papermc.paper.event.player.AsyncChatEvent;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.entity.Player;
@@ -41,33 +42,19 @@ public class GlobalShopChatListener implements Listener {
         // 处理取消
         if (message.equalsIgnoreCase("取消") || message.equalsIgnoreCase("cancel")) {
             sessionManager.removeSession(player.getUniqueId());
-            // 退回物品
+            // 原子消费后统一通过安全投递原语在玩家区域线程退回（离线/切服/满包自动入待领取邮箱）
             if (session.markConsumed()) {
-                plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
-                    if (!player.isOnline()) {
-                        // 玩家离线：物品存入待领取（防丢）
-                        plugin.getGlobalShopManager().createReturnEntryForOffline(
-                                player.getUniqueId(), session.getItemData(), null, null, session.getAmount());
-                        return;
-                    }
-                    org.bukkit.inventory.ItemStack item = dev.user.shop.util.ItemDataUtil.deserializeItem(session.getItemData());
-                    if (item == null) {
-                        plugin.getGlobalShopManager().createReturnEntryForOffline(
-                                player.getUniqueId(), session.getItemData(), null, null, session.getAmount());
-                        player.sendMessage("§c已取消上架，物品数据异常已存入待领取");
-                        return;
-                    }
-                    item.setAmount(session.getAmount());
-                    java.util.Collection<org.bukkit.inventory.ItemStack> leftover = player.getInventory().addItem(item).values();
-                    if (!leftover.isEmpty()) {
-                        int leftoverCount = leftover.stream().mapToInt(org.bukkit.inventory.ItemStack::getAmount).sum();
-                        if (leftoverCount > 0) {
-                            plugin.getGlobalShopManager().createReturnEntryForOffline(
-                                    player.getUniqueId(), session.getItemData(), null, null, leftoverCount);
-                        }
-                    }
-                    player.sendMessage("§c已取消上架，物品已退回");
-                });
+                PlayerDeliveryUtil.deliverBytesOrStore(
+                        plugin,
+                        player.getUniqueId(),
+                        session.getItemData(),
+                        session.getItemKey(),
+                        session.getItemDisplayName(),
+                        session.getAmount(),
+                        PlayerDeliveryUtil.REASON_RETURN,
+                        null,
+                        () -> player.sendMessage("§c已取消上架，物品已退回")
+                );
             }
             return;
         }

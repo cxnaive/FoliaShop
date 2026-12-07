@@ -1,6 +1,7 @@
 package dev.user.shop.economy;
 
 import dev.user.shop.FoliaShopPlugin;
+import dev.user.shop.util.FoliaSchedulerUtil;
 import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
@@ -34,9 +35,9 @@ public class ExchangeSessionManager {
                 if (now - entry.getValue().getCreateTime() > TIMEOUT_MILLIS) {
                     Player player = Bukkit.getPlayer(entry.getKey());
                     if (player != null && player.isOnline()) {
-                        plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
-                            player.sendMessage("§c兑换超时，已自动取消");
-                        });
+                        FoliaSchedulerUtil.runOnPlayer(plugin, player, () ->
+                            player.sendMessage("§c兑换超时，已自动取消")
+                        );
                     }
                     return true;
                 }

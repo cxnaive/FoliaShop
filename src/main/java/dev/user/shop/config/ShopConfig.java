@@ -28,6 +28,7 @@ public class ShopConfig {
     private String mysqlPassword;
     private int mysqlPoolSize;
     private String h2Filename;
+    private String databaseTimezone;
 
     // 经济设置
     private boolean economyEnabled;
@@ -59,6 +60,7 @@ public class ShopConfig {
     private double globalShopListingFee;
     private int globalShopMaxListings;
     private int globalShopExpiredRetainDays;
+    private boolean globalShopMaintenanceEnabled;
 
     // 展示实体设置
     private boolean displayEntityEnabled;
@@ -261,6 +263,10 @@ public class ShopConfig {
         this.mysqlPassword = config.getString("database.mysql.password", "password");
         this.mysqlPoolSize = config.getInt("database.mysql.pool-size", 10);
         this.h2Filename = config.getString("database.h2.filename", "foliashop");
+        this.databaseTimezone = config.getString("database.timezone", "");
+        if (!dev.user.shop.util.TimeUtil.configureZone(this.databaseTimezone)) {
+            plugin.getLogger().warning("无效的 database.timezone 配置 '" + this.databaseTimezone + "'，已回退至系统默认时区");
+        }
 
         // 经济设置（仅从主配置读取）
         this.economyEnabled = config.getBoolean("economy.enabled", true);
@@ -292,6 +298,7 @@ public class ShopConfig {
         this.globalShopListingFee = config.getDouble("globalshop.listing-fee", 100.0);
         this.globalShopMaxListings = config.getInt("globalshop.max-listings-per-player", 10);
         this.globalShopExpiredRetainDays = config.getInt("globalshop.expired-retain-days", 30);
+        this.globalShopMaintenanceEnabled = config.getBoolean("globalshop.maintenance-enabled", true);
 
         // 展示实体设置（gacha.yml 中 display-entity 在根级别）
         this.displayEntityEnabled = getGachaBoolean("display-entity.enabled", true);
@@ -368,6 +375,7 @@ public class ShopConfig {
     public String getMysqlPassword() { return mysqlPassword; }
     public int getMysqlPoolSize() { return mysqlPoolSize; }
     public String getH2Filename() { return h2Filename; }
+    public String getDatabaseTimezone() { return databaseTimezone; }
 
     public boolean isEconomyEnabled() { return economyEnabled; }
     public String getCurrencyName() { return currencyName; }
@@ -401,6 +409,7 @@ public class ShopConfig {
     public double getGlobalShopListingFee() { return globalShopListingFee; }
     public int getGlobalShopMaxListings() { return globalShopMaxListings; }
     public int getGlobalShopExpiredRetainDays() { return globalShopExpiredRetainDays; }
+    public boolean isGlobalShopMaintenanceEnabled() { return globalShopMaintenanceEnabled; }
     public long getGlobalShopRentalPeriodMs() { return globalShopRentalPeriodDays * 24 * 60 * 60 * 1000L; }
 
     // 展示实体设置 Getters

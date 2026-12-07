@@ -15,12 +15,16 @@ import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class DatabaseManager {
 
     private final FoliaShopPlugin plugin;
     private HikariDataSource dataSource;
+    private volatile boolean supportsSkipLocked = false;
 
     public DatabaseManager(FoliaShopPlugin plugin) {
         this.plugin = plugin;
@@ -39,7 +43,7 @@ public class DatabaseManager {
 
             String type = plugin.getShopConfig().getDatabaseType();
 
-            if (type.equalsIgnoreCase("mysql")) {
+            if (isMySQL()) {
                 initMySQL();
             } else {
                 initH2();
@@ -48,7 +52,11 @@ public class DatabaseManager {
             // 创建表
             createTables();
 
-            plugin.getLogger().info("数据库连接成功！类型: " + type);
+            // 探测数据库能力（如 MySQL 8+ / MariaDB 10.6+ 的 FOR UPDATE SKIP LOCKED）
+            detectCapabilities();
+
+            plugin.getLogger().info("数据库连接成功！类型: " + type +
+                    (supportsSkipLocked ? " (支持 SKIP LOCKED)" : ""));
             return true;
         } catch (Exception e) {
             plugin.getLogger().severe("数据库初始化失败: " + e.getMessage());
@@ -77,7 +85,10 @@ public class DatabaseManager {
             plugin.getLogger().warning("MySQL 驱动注册失败（可能已注册）: " + e.getMessage());
         }
 
-        config.setJdbcUrl(String.format("jdbc:mysql://%s:%d/%s?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC",
+        config.setJdbcUrl(String.format(
+                "jdbc:mysql://%s:%d/%s?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC" +
+                "&connectTimeout=5000&socketTimeout=15000" +
+                "&cachePrepStmts=true&prepStmtCacheSize=250&prepStmtCacheSqlLimit=2048&useServerPrepStmts=true",
                 host, port, database));
         config.setUsername(username);
         config.setPassword(password);
@@ -392,8 +403,12 @@ public class DatabaseManager {
             {"idx_gs_listing_seller", "global_shop_listings", "seller_uuid"},
             {"idx_gs_listing_status", "global_shop_listings", "status"},
             {"idx_gs_listing_expire", "global_shop_listings", "expire_at"},
+            {"idx_gs_listing_status_created", "global_shop_listings", "status, created_at"},
+            {"idx_gs_listing_seller_status_created", "global_shop_listings", "seller_uuid, status, created_at"},
+            {"idx_gs_listing_status_expire", "global_shop_listings", "status, expire_at"},
             {"idx_gs_return_owner", "global_shop_returns", "owner_uuid"},
             {"idx_gs_return_claimed", "global_shop_returns", "owner_uuid, claimed"},
+            {"idx_gs_return_claimed_created", "global_shop_returns", "claimed, created_at"},
             {"idx_gs_return_listing", "global_shop_returns", "listing_id"},
             {"idx_gs_tx_buyer", "global_shop_transactions", "buyer_uuid"},
             {"idx_gs_tx_seller", "global_shop_transactions", "seller_uuid"},
@@ -407,26 +422,60 @@ public class DatabaseManager {
 
             try {
                 if (isMySQL) {
-                    // MySQL: 直接执行，如果索引已存在会报错，捕获异常即可
+                    // MySQL: 直接执行，如果索引已存在会报错 (errorCode 1061)，捕获异常即可
                     stmt.execute("CREATE INDEX " + indexName + " ON " + tableName + " (" + columnName + ")");
                 } else {
                     // H2: 支持 IF NOT EXISTS
                     stmt.execute("CREATE INDEX IF NOT EXISTS " + indexName + " ON " + tableName + " (" + columnName + ")");
                 }
             } catch (SQLException e) {
-                // 检查是否是"索引已存在"的错误
-                String msg = e.getMessage().toLowerCase();
-                if (msg.contains("duplicate") || msg.contains("already exists") ||
-                    msg.contains("idx_player") || msg.contains("idx_timestamp") ||
-                    msg.contains("idx_gacha") || msg.contains("idx_pity") ||
-                    msg.contains("idx_block")) {
-                    // 索引已存在，忽略错误
+                // 检查是否是"索引已存在"的错误 (MySQL 1061 ER_DUP_KEYNAME / 通用提示)
+                String msg = e.getMessage() != null ? e.getMessage().toLowerCase() : "";
+                if (e.getErrorCode() == 1061 || msg.contains("duplicate") || msg.contains("already exists")) {
                     plugin.getLogger().fine("索引 " + indexName + " 已存在，跳过创建");
                 } else {
-                    // 其他错误，重新抛出
                     throw e;
                 }
             }
+        }
+    }
+
+    private static final Pattern MARIADB_VERSION_PATTERN =
+            Pattern.compile("(\\d+)\\.(\\d+)(?:\\.\\d+)?[^\\s-]*-mariadb", Pattern.CASE_INSENSITIVE);
+
+    private boolean hasColumn(Connection conn, String tableName, String columnName) throws SQLException {
+        DatabaseMetaData metaData = conn.getMetaData();
+        String catalog = conn.getCatalog();
+        String lowerTable = tableName.toLowerCase(Locale.ROOT);
+        String lowerCol = columnName.toLowerCase(Locale.ROOT);
+        try (ResultSet columns = metaData.getColumns(catalog, null, lowerTable, lowerCol)) {
+            if (columns.next()) {
+                return true;
+            }
+        }
+        String upperTable = tableName.toUpperCase(Locale.ROOT);
+        String upperCol = columnName.toUpperCase(Locale.ROOT);
+        try (ResultSet columns = metaData.getColumns(catalog, null, upperTable, upperCol)) {
+            return columns.next();
+        }
+    }
+
+    private void ensureColumn(Connection conn, String tableName, String columnName, String columnDefinition) {
+        try {
+            if (hasColumn(conn, tableName, columnName)) {
+                return;
+            }
+            plugin.getLogger().info("[数据库迁移] 正在添加 " + columnName + " 列到 " + tableName + " 表...");
+            try (Statement stmt = conn.createStatement()) {
+                stmt.execute("ALTER TABLE " + tableName + " ADD COLUMN " + columnName + " " + columnDefinition);
+                plugin.getLogger().info("[数据库迁移] " + columnName + " 列添加成功");
+            }
+        } catch (SQLException e) {
+            // 多服并发首次启动时，另一个节点可能刚完成同一列迁移（MySQL/MariaDB error 1060）
+            if (e.getErrorCode() == 1060 || (e.getMessage() != null && e.getMessage().toLowerCase(Locale.ROOT).contains("duplicate column"))) {
+                return;
+            }
+            plugin.getLogger().warning("[数据库迁移] 添加 " + columnName + " 列失败: " + e.getMessage());
         }
     }
 
@@ -434,256 +483,70 @@ public class DatabaseManager {
      * 数据库迁移：添加 daily_limit 列到 shop_items 表
      */
     private void migrateAddDailyLimitColumn(Connection conn) {
-        try {
-            // 检查列是否存在
-            DatabaseMetaData metaData = conn.getMetaData();
-            boolean columnExists = false;
-            try (ResultSet columns = metaData.getColumns(null, null, "SHOP_ITEMS", "DAILY_LIMIT")) {
-                if (columns.next()) {
-                    columnExists = true;
-                }
-            }
-
-            // 如果列不存在，添加它
-            if (!columnExists) {
-                plugin.getLogger().info("[数据库迁移] 正在添加 daily_limit 列到 shop_items 表...");
-                try (Statement stmt = conn.createStatement()) {
-                    stmt.execute("ALTER TABLE shop_items ADD COLUMN daily_limit INT DEFAULT 0");
-                    plugin.getLogger().info("[数据库迁移] daily_limit 列添加成功");
-                }
-            }
-        } catch (SQLException e) {
-            plugin.getLogger().warning("[数据库迁移] 添加 daily_limit 列失败: " + e.getMessage());
-        }
+        ensureColumn(conn, "shop_items", "daily_limit", "INT DEFAULT 0");
     }
 
     /**
      * 数据库迁移：添加 components 列到 shop_items 表
      */
     private void migrateAddComponentsColumn(Connection conn) {
-        try {
-            // 检查列是否存在
-            DatabaseMetaData metaData = conn.getMetaData();
-            boolean columnExists = false;
-            try (ResultSet columns = metaData.getColumns(null, null, "SHOP_ITEMS", "COMPONENTS")) {
-                if (columns.next()) {
-                    columnExists = true;
-                }
-            }
-
-            // 如果列不存在，添加它
-            if (!columnExists) {
-                plugin.getLogger().info("[数据库迁移] 正在添加 components 列到 shop_items 表...");
-                try (Statement stmt = conn.createStatement()) {
-                    stmt.execute("ALTER TABLE shop_items ADD COLUMN components TEXT");
-                    plugin.getLogger().info("[数据库迁移] components 列添加成功");
-                }
-            }
-        } catch (SQLException e) {
-            plugin.getLogger().warning("[数据库迁移] 添加 components 列失败: " + e.getMessage());
-        }
+        ensureColumn(conn, "shop_items", "components", "TEXT");
     }
 
     /**
      * 数据库迁移：添加 buy_points 列到 shop_items 表
      */
     private void migrateAddBuyPointsColumn(Connection conn) {
-        try {
-            // 检查列是否存在
-            DatabaseMetaData metaData = conn.getMetaData();
-            boolean columnExists = false;
-            try (ResultSet columns = metaData.getColumns(null, null, "SHOP_ITEMS", "BUY_POINTS")) {
-                if (columns.next()) {
-                    columnExists = true;
-                }
-            }
-
-            // 如果列不存在，添加它
-            if (!columnExists) {
-                plugin.getLogger().info("[数据库迁移] 正在添加 buy_points 列到 shop_items 表...");
-                try (Statement stmt = conn.createStatement()) {
-                    stmt.execute("ALTER TABLE shop_items ADD COLUMN buy_points INT DEFAULT 0");
-                    plugin.getLogger().info("[数据库迁移] buy_points 列添加成功");
-                }
-            }
-        } catch (SQLException e) {
-            plugin.getLogger().warning("[数据库迁移] 添加 buy_points 列失败: " + e.getMessage());
-        }
+        ensureColumn(conn, "shop_items", "buy_points", "INT DEFAULT 0");
     }
 
     /**
      * 数据库迁移：添加 player_limit 列到 shop_items 表
      */
     private void migrateAddPlayerLimitColumn(Connection conn) {
-        try {
-            DatabaseMetaData metaData = conn.getMetaData();
-            boolean columnExists = false;
-            try (ResultSet columns = metaData.getColumns(null, null, "SHOP_ITEMS", "PLAYER_LIMIT")) {
-                if (columns.next()) {
-                    columnExists = true;
-                }
-            }
-            if (!columnExists) {
-                plugin.getLogger().info("[数据库迁移] 正在添加 player_limit 列到 shop_items 表...");
-                try (Statement stmt = conn.createStatement()) {
-                    stmt.execute("ALTER TABLE shop_items ADD COLUMN player_limit INT DEFAULT 0");
-                    plugin.getLogger().info("[数据库迁移] player_limit 列添加成功");
-                }
-            }
-        } catch (SQLException e) {
-            plugin.getLogger().warning("[数据库迁移] 添加 player_limit 列失败: " + e.getMessage());
-        }
+        ensureColumn(conn, "shop_items", "player_limit", "INT DEFAULT 0");
     }
 
     /**
      * 数据库迁移：添加 commands 列到 shop_items 表
      */
     private void migrateAddCommandsColumn(Connection conn) {
-        try {
-            DatabaseMetaData metaData = conn.getMetaData();
-            boolean columnExists = false;
-            try (ResultSet columns = metaData.getColumns(null, null, "SHOP_ITEMS", "COMMANDS")) {
-                if (columns.next()) {
-                    columnExists = true;
-                }
-            }
-            if (!columnExists) {
-                plugin.getLogger().info("[数据库迁移] 正在添加 commands 列到 shop_items 表...");
-                try (Statement stmt = conn.createStatement()) {
-                    stmt.execute("ALTER TABLE shop_items ADD COLUMN commands TEXT");
-                    plugin.getLogger().info("[数据库迁移] commands 列添加成功");
-                }
-            }
-        } catch (SQLException e) {
-            plugin.getLogger().warning("[数据库迁移] 添加 commands 列失败: " + e.getMessage());
-        }
+        ensureColumn(conn, "shop_items", "commands", "TEXT");
     }
 
     /**
      * 数据库迁移：添加 conditions 列到 shop_items 表
      */
     private void migrateAddConditionsColumn(Connection conn) {
-        try {
-            DatabaseMetaData metaData = conn.getMetaData();
-            boolean columnExists = false;
-            try (ResultSet columns = metaData.getColumns(null, null, "SHOP_ITEMS", "CONDITIONS")) {
-                if (columns.next()) {
-                    columnExists = true;
-                }
-            }
-            if (!columnExists) {
-                plugin.getLogger().info("[数据库迁移] 正在添加 conditions 列到 shop_items 表...");
-                try (Statement stmt = conn.createStatement()) {
-                    stmt.execute("ALTER TABLE shop_items ADD COLUMN conditions TEXT");
-                    plugin.getLogger().info("[数据库迁移] conditions 列添加成功");
-                }
-            }
-        } catch (SQLException e) {
-            plugin.getLogger().warning("[数据库迁移] 添加 conditions 列失败: " + e.getMessage());
-        }
+        ensureColumn(conn, "shop_items", "conditions", "TEXT");
     }
 
     /**
      * 数据库迁移：添加 give_item 列到 shop_items 表
      */
     private void migrateAddGiveItemColumn(Connection conn) {
-        try {
-            DatabaseMetaData metaData = conn.getMetaData();
-            boolean columnExists = false;
-            try (ResultSet columns = metaData.getColumns(null, null, "SHOP_ITEMS", "GIVE_ITEM")) {
-                if (columns.next()) {
-                    columnExists = true;
-                }
-            }
-            if (!columnExists) {
-                plugin.getLogger().info("[数据库迁移] 正在添加 give_item 列到 shop_items 表...");
-                try (Statement stmt = conn.createStatement()) {
-                    stmt.execute("ALTER TABLE shop_items ADD COLUMN give_item BOOLEAN DEFAULT TRUE");
-                    plugin.getLogger().info("[数据库迁移] give_item 列添加成功");
-                }
-            }
-        } catch (SQLException e) {
-            plugin.getLogger().warning("[数据库迁移] 添加 give_item 列失败: " + e.getMessage());
-        }
+        ensureColumn(conn, "shop_items", "give_item", "BOOLEAN DEFAULT TRUE");
     }
 
     /**
      * 数据库迁移：添加 display_entity_uuid 列到 gacha_block_bindings 表
      */
     private void migrateAddDisplayEntityUuidColumn(Connection conn) {
-        try {
-            // 检查列是否存在
-            DatabaseMetaData metaData = conn.getMetaData();
-            boolean columnExists = false;
-            try (ResultSet columns = metaData.getColumns(null, null, "GACHA_BLOCK_BINDINGS", "DISPLAY_ENTITY_UUID")) {
-                if (columns.next()) {
-                    columnExists = true;
-                }
-            }
-
-            // 如果列不存在，添加它
-            if (!columnExists) {
-                plugin.getLogger().info("[数据库迁移] 正在添加 display_entity_uuid 列到 gacha_block_bindings 表...");
-                try (Statement stmt = conn.createStatement()) {
-                    stmt.execute("ALTER TABLE gacha_block_bindings ADD COLUMN display_entity_uuid VARCHAR(36)");
-                    plugin.getLogger().info("[数据库迁移] display_entity_uuid 列添加成功");
-                }
-            }
-        } catch (SQLException e) {
-            plugin.getLogger().warning("[数据库迁移] 添加 display_entity_uuid 列失败: " + e.getMessage());
-        }
+        ensureColumn(conn, "gacha_block_bindings", "display_entity_uuid", "VARCHAR(36)");
     }
 
     /**
      * 数据库迁移：添加 outdated 列到 gacha_block_bindings 表
      */
     private void migrateAddOutdatedColumn(Connection conn) {
-        try {
-            // 检查列是否存在
-            DatabaseMetaData metaData = conn.getMetaData();
-            boolean columnExists = false;
-            try (ResultSet columns = metaData.getColumns(null, null, "GACHA_BLOCK_BINDINGS", "OUTDATED")) {
-                if (columns.next()) {
-                    columnExists = true;
-                }
-            }
-
-            // 如果列不存在，添加它
-            if (!columnExists) {
-                plugin.getLogger().info("[数据库迁移] 正在添加 outdated 列到 gacha_block_bindings 表...");
-                try (Statement stmt = conn.createStatement()) {
-                    stmt.execute("ALTER TABLE gacha_block_bindings ADD COLUMN outdated BOOLEAN DEFAULT FALSE");
-                    plugin.getLogger().info("[数据库迁移] outdated 列添加成功");
-                }
-            }
-        } catch (SQLException e) {
-            plugin.getLogger().warning("[数据库迁移] 添加 outdated 列失败: " + e.getMessage());
-        }
+        ensureColumn(conn, "gacha_block_bindings", "outdated", "BOOLEAN DEFAULT FALSE");
     }
 
     /**
      * 数据库迁移：给 gacha_records 添加 source 列
      */
     private void migrateAddSourceColumn(Connection conn) {
-        try {
-            DatabaseMetaData metaData = conn.getMetaData();
-            boolean columnExists = false;
-            try (ResultSet columns = metaData.getColumns(null, null, "GACHA_RECORDS", "SOURCE")) {
-                if (columns.next()) {
-                    columnExists = true;
-                }
-            }
-
-            if (!columnExists) {
-                plugin.getLogger().info("[数据库迁移] 正在添加 source 列到 gacha_records 表...");
-                try (Statement stmt = conn.createStatement()) {
-                    stmt.execute("ALTER TABLE gacha_records ADD COLUMN source VARCHAR(10) DEFAULT 'draw'");
-                    plugin.getLogger().info("[数据库迁移] source 列添加成功");
-                }
-            }
-        } catch (SQLException e) {
-            plugin.getLogger().warning("[数据库迁移] 添加 source 列失败: " + e.getMessage());
-        }
+        ensureColumn(conn, "gacha_records", "source", "VARCHAR(10) DEFAULT 'draw'");
     }
 
     /**
@@ -880,5 +743,45 @@ public class DatabaseManager {
     public boolean isMySQL() {
         String dbType = plugin.getShopConfig().getDatabaseType().toLowerCase();
         return dbType.equals("mysql") || dbType.equals("mariadb");
+    }
+
+    public boolean supportsSkipLocked() {
+        return supportsSkipLocked;
+    }
+
+    static boolean parseSupportsSkipLocked(String productName, String productVersion, int major, int minor) {
+        String product = productName != null ? productName.toLowerCase(Locale.ROOT) : "";
+        String version = productVersion != null ? productVersion.toLowerCase(Locale.ROOT) : "";
+
+        if (product.contains("mariadb") || version.contains("mariadb")) {
+            // MariaDB 握手版本在 MySQL Connector/J 下常带 "5.5.5-" 复制兼容前缀（如 "5.5.5-10.11.19-MariaDB-ubu2204"），
+            // 直接使用 meta.getDatabaseMajorVersion() 会误判为 5.5，需从版本字符串提取真实 MariaDB 主次版本。
+            Matcher matcher = MARIADB_VERSION_PATTERN.matcher(version);
+            if (matcher.find()) {
+                int mariaMajor = Integer.parseInt(matcher.group(1));
+                int mariaMinor = Integer.parseInt(matcher.group(2));
+                return (mariaMajor > 10) || (mariaMajor == 10 && mariaMinor >= 6);
+            }
+            return (major > 10) || (major == 10 && minor >= 6);
+        }
+        return major >= 8;
+    }
+
+    private void detectCapabilities() {
+        this.supportsSkipLocked = false;
+        if (!isMySQL()) {
+            return;
+        }
+        try (Connection conn = getConnection()) {
+            DatabaseMetaData meta = conn.getMetaData();
+            this.supportsSkipLocked = parseSupportsSkipLocked(
+                    meta.getDatabaseProductName(),
+                    meta.getDatabaseProductVersion(),
+                    meta.getDatabaseMajorVersion(),
+                    meta.getDatabaseMinorVersion()
+            );
+        } catch (SQLException e) {
+            plugin.getLogger().fine("探测数据库 SKIP LOCKED 能力失败，默认回退标准行锁: " + e.getMessage());
+        }
     }
 }

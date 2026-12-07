@@ -2,6 +2,7 @@ package dev.user.shop.gui;
 
 import dev.user.shop.FoliaShopPlugin;
 import dev.user.shop.globalshop.GlobalShopListing;
+import dev.user.shop.util.FoliaSchedulerUtil;
 import dev.user.shop.util.ItemUtil;
 import dev.user.shop.util.MessageUtil;
 import org.bukkit.Material;
@@ -32,9 +33,9 @@ public class GlobalShopManageGUI extends AbstractGUI {
     protected void initialize() {
         fillBorder();
 
-        plugin.getGlobalShopManager().getMyListings(player.getUniqueId(), page, ITEMS_PER_PAGE, listings -> {
-            plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
-                if (!player.isOnline() || player.getOpenInventory().getTopInventory() != inventory) return;
+        plugin.getGlobalShopManager().getMyListings(player.getUniqueId(), page, ITEMS_PER_PAGE, listings ->
+            FoliaSchedulerUtil.runOnPlayer(plugin, player, () -> {
+                if (player.getOpenInventory().getTopInventory() != inventory) return;
 
                 if (listings.isEmpty() && page == 0) {
                     ItemStack emptyInfo = createDecorItem("empty", Material.BARRIER);
@@ -71,19 +72,15 @@ public class GlobalShopManageGUI extends AbstractGUI {
                 }
 
                 setupNavigation(listings.size());
-            });
-        });
+            })
+        );
     }
 
     private void handleCancel(Player player, GlobalShopListing listing) {
         player.closeInventory();
-        plugin.getGlobalShopManager().cancelListing(player, listing.getId(), success -> {
-            plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
-                if (!player.isOnline()) return;
-                // 刷新页面
-                new GlobalShopManageGUI(plugin, player, page).open();
-            });
-        });
+        plugin.getGlobalShopManager().cancelListing(player, listing.getId(), success ->
+            FoliaSchedulerUtil.runOnPlayer(plugin, player, () -> new GlobalShopManageGUI(plugin, player, page).open())
+        );
     }
 
     private void setupNavigation(int loadedCount) {

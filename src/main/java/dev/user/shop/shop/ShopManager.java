@@ -5,6 +5,7 @@ import com.google.gson.reflect.TypeToken;
 import dev.user.shop.FoliaShopPlugin;
 import dev.user.shop.util.ItemUtil;
 import dev.user.shop.util.PriceUtil;
+import dev.user.shop.util.TimeUtil;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.inventory.ItemStack;
 
@@ -321,11 +322,11 @@ public class ShopManager {
                     }
                     existingItem.setDisplayItem(item);
                 }
-                // 同步回数据库
-                saveItem(existingItem);
+                // 同步配置字段回数据库（不覆写 DB 中的实时 stock，防止多服 reload 覆盖并发成交扣减）
+                syncConfigItem(existingItem);
                 updatedCount++;
             } else {
-                // 新商品：创建并保存
+                // 新商品：创建并保存（仅首次插入写入配置 stock，冲突更新时不覆写 stock）
                 ShopItem shopItem = new ShopItem(id, itemKey, buyPrice, sellPrice, buyPoints, stock, category, slot, dailyLimit, components);
                 shopItem.setBuyPriceMax(buyPriceMax);
                 shopItem.setSellPriceMax(sellPriceMax);
@@ -342,7 +343,7 @@ public class ShopManager {
                     shopItem.setDisplayItem(item);
                 }
                 items.put(id, shopItem);
-                saveItem(shopItem);
+                syncConfigItem(shopItem);
                 newCount++;
             }
         }
@@ -434,10 +435,10 @@ public class ShopManager {
     }
 
     /**
-     * 更新商品库存（管理界面使用）
+     * 更新商品库存为绝对值（管理界面设为无限/清空库存用）
      * @param itemId 商品ID
-     * @param newStock 新库存
-     * @param callback 回调函数，true表示成功（可选）
+     * @param newStock 新库存（-1=无限，>=0=有限）
+     * @param callback 回调函数，参数为成功后的最新库存；失败为 null（可选）
      */
     public void updateItemStock(String itemId, int newStock, java.util.function.Consumer<Boolean> callback) {
         // 先更新数据库，成功后更新内存
@@ -467,12 +468,175 @@ public class ShopManager {
     }
 
     /**
+     * 原子相对调整商品库存（管理界面 +1/+10/+64/-1/-10 用，避免多服编辑覆盖其他服同时发生的成交）。
+     * @param itemId 商品ID
+     * @param delta 增量（可正可负）
+     * @param callback 回调返回调整后的 DB 实时库存；失败返回 null
+     */
+    public void adjustItemStock(String itemId, int delta, java.util.function.Consumer<Integer> callback) {
+        plugin.getDatabaseQueue().submit("adjustStock", conn -> {
+            conn.setAutoCommit(false);
+            try {
+                Integer updatedStock = adjustItemStockInTx(conn, itemId, delta);
+                if (updatedStock == null) {
+                    conn.rollback();
+                    return null;
+                }
+                conn.commit();
+                return updatedStock;
+            } catch (SQLException e) {
+                conn.rollback();
+                throw e;
+            } finally {
+                conn.setAutoCommit(true);
+            }
+        }, updatedStock -> {
+            if (updatedStock != null) {
+                ShopItem item = items.get(itemId);
+                if (item != null) {
+                    item.setStock(updatedStock);
+                }
+            }
+            if (callback != null) {
+                callback.accept(updatedStock);
+            }
+        }, error -> {
+            plugin.getLogger().warning("相对调整库存失败 [" + itemId + "]: " + error.getMessage());
+            if (callback != null) {
+                callback.accept(null);
+            }
+        });
+    }
+
+    static Integer adjustItemStockInTx(java.sql.Connection conn, String itemId, int delta) throws SQLException {
+        String selectSql = "SELECT stock FROM shop_items WHERE id = ? FOR UPDATE";
+        int current;
+        try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
+            ps.setString(1, itemId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) return null;
+                current = rs.getInt("stock");
+            }
+        }
+        int base = current < 0 ? 0 : current;
+        int newStock = Math.max(0, base + delta);
+        try (PreparedStatement ps = conn.prepareStatement("UPDATE shop_items SET stock = ? WHERE id = ?")) {
+            ps.setInt(1, newStock);
+            ps.setString(2, itemId);
+            if (ps.executeUpdate() == 0) return null;
+        }
+        return newStock;
+    }
+
+    /**
      * 更新商品库存（无回调版本，向后兼容）
      */
     public void updateItemStock(String itemId, int newStock) {
         updateItemStock(itemId, newStock, null);
     }
 
+    /**
+     * 启动 / reload 配置同步专用：新增商品写入初始 stock；已有商品仅更新配置字段，绝不覆写 DB 中的实时 stock。
+     */
+    public void syncConfigItem(ShopItem item) {
+        if (item.isAutoFill()) return;
+        plugin.getDatabaseQueue().submit("syncConfigShopItem", conn -> {
+            boolean isMySQL = plugin.getDatabaseManager().isMySQL();
+            String componentsJson = item.hasComponents() ? componentsToJson(item.getComponents()) : null;
+            String commandsJson = item.hasCommands() ? listToJson(item.getCommands()) : null;
+            String conditionsJson = item.hasConditions() ? listToJson(item.getConditions()) : null;
+            syncConfigItemSql(conn, isMySQL, item, componentsJson, commandsJson, conditionsJson);
+            return null;
+        });
+    }
+
+    static void syncConfigItemSql(java.sql.Connection conn, boolean isMySQL, ShopItem item,
+                                  String componentsJson, String commandsJson, String conditionsJson) throws SQLException {
+        if (isMySQL) {
+            String sql = "INSERT INTO shop_items (id, item_key, buy_price, sell_price, buy_points, stock, category, slot, enabled, daily_limit, player_limit, components, commands, conditions, give_item) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+                    "ON DUPLICATE KEY UPDATE item_key=?, buy_price=?, sell_price=?, buy_points=?, category=?, slot=?, enabled=?, daily_limit=?, player_limit=?, components=?, commands=?, conditions=?, give_item=?";
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setString(1, item.getId());
+                ps.setString(2, item.getItemKey());
+                ps.setDouble(3, item.getBuyPrice());
+                ps.setDouble(4, item.getSellPrice());
+                ps.setInt(5, item.getBuyPoints());
+                ps.setInt(6, item.getStock());
+                ps.setString(7, item.getCategory());
+                ps.setInt(8, item.getSlot());
+                ps.setBoolean(9, item.isEnabled());
+                ps.setInt(10, item.getDailyLimit());
+                ps.setInt(11, item.getPlayerLimit());
+                ps.setString(12, componentsJson);
+                ps.setString(13, commandsJson);
+                ps.setString(14, conditionsJson);
+                ps.setBoolean(15, item.isGiveItem());
+
+                ps.setString(16, item.getItemKey());
+                ps.setDouble(17, item.getBuyPrice());
+                ps.setDouble(18, item.getSellPrice());
+                ps.setInt(19, item.getBuyPoints());
+                ps.setString(20, item.getCategory());
+                ps.setInt(21, item.getSlot());
+                ps.setBoolean(22, item.isEnabled());
+                ps.setInt(23, item.getDailyLimit());
+                ps.setInt(24, item.getPlayerLimit());
+                ps.setString(25, componentsJson);
+                ps.setString(26, commandsJson);
+                ps.setString(27, conditionsJson);
+                ps.setBoolean(28, item.isGiveItem());
+                ps.executeUpdate();
+            }
+        } else {
+            // H2: 先更新非 stock 列；不存在时再插入含初始 stock 的新行
+            String updateSql = "UPDATE shop_items SET item_key=?, buy_price=?, sell_price=?, buy_points=?, category=?, slot=?, enabled=?, daily_limit=?, player_limit=?, components=?, commands=?, conditions=?, give_item=? WHERE id=?";
+            int updated;
+            try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
+                ps.setString(1, item.getItemKey());
+                ps.setDouble(2, item.getBuyPrice());
+                ps.setDouble(3, item.getSellPrice());
+                ps.setInt(4, item.getBuyPoints());
+                ps.setString(5, item.getCategory());
+                ps.setInt(6, item.getSlot());
+                ps.setBoolean(7, item.isEnabled());
+                ps.setInt(8, item.getDailyLimit());
+                ps.setInt(9, item.getPlayerLimit());
+                ps.setString(10, componentsJson);
+                ps.setString(11, commandsJson);
+                ps.setString(12, conditionsJson);
+                ps.setBoolean(13, item.isGiveItem());
+                ps.setString(14, item.getId());
+                updated = ps.executeUpdate();
+            }
+            if (updated == 0) {
+                String insertSql = "INSERT INTO shop_items (id, item_key, buy_price, sell_price, buy_points, stock, category, slot, enabled, daily_limit, player_limit, components, commands, conditions, give_item) " +
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
+                    ps.setString(1, item.getId());
+                    ps.setString(2, item.getItemKey());
+                    ps.setDouble(3, item.getBuyPrice());
+                    ps.setDouble(4, item.getSellPrice());
+                    ps.setInt(5, item.getBuyPoints());
+                    ps.setInt(6, item.getStock());
+                    ps.setString(7, item.getCategory());
+                    ps.setInt(8, item.getSlot());
+                    ps.setBoolean(9, item.isEnabled());
+                    ps.setInt(10, item.getDailyLimit());
+                    ps.setInt(11, item.getPlayerLimit());
+                    ps.setString(12, componentsJson);
+                    ps.setString(13, commandsJson);
+                    ps.setString(14, conditionsJson);
+                    ps.setBoolean(15, item.isGiveItem());
+                    ps.executeUpdate();
+                }
+            }
+        }
+    }
+
+    /**
+     * 完整保存商品（包含覆写 stock，仅用于管理员显式从配置重置单品等场景）。
+     */
     public void saveItem(ShopItem item) {
         // namespace 自动填充物品仅存内存，不写 DB
         if (item.isAutoFill()) return;
@@ -610,23 +774,28 @@ public class ShopManager {
     }
 
     /**
-     * 原子性增加库存（用于出售回商店）
-     * @param itemId 商品ID
-     * @param amount 增加数量
+     * 原子性增加库存（用于出售回商店）。
+     * 仅对有限库存（{@code stock >= 0}）生效，严格防止把无限库存 {@code -1} 污染为正数有限库存。
      */
     public void atomicAddStock(String itemId, int amount) {
+        if (amount <= 0) return;
         plugin.getDatabaseQueue().submit("atomicAddStock", conn -> {
-            String sql = "UPDATE shop_items SET stock = stock + ? WHERE id = ?";
-            try (PreparedStatement ps = conn.prepareStatement(sql)) {
-                ps.setInt(1, amount);
-                ps.setString(2, itemId);
-                ps.executeUpdate();
+            if (atomicAddStockSql(conn, itemId, amount)) {
+                // 从数据库刷新最新库存到内存（确保跨服一致性）
+                refreshItemStockFromDatabase(conn, itemId);
             }
-
-            // 从数据库刷新最新库存到内存（确保跨服一致性）
-            refreshItemStockFromDatabase(conn, itemId);
             return null;
         });
+    }
+
+    static boolean atomicAddStockSql(java.sql.Connection conn, String itemId, int amount) throws SQLException {
+        if (amount <= 0) return false;
+        String sql = "UPDATE shop_items SET stock = stock + ? WHERE id = ? AND stock >= 0";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, amount);
+            ps.setString(2, itemId);
+            return ps.executeUpdate() > 0;
+        }
     }
 
     /**
@@ -690,8 +859,27 @@ public class ShopManager {
         String itemKey = itemSection.getString("item");
         if (itemKey == null || itemKey.isEmpty()) return false;
 
-        double buyPrice = itemSection.getDouble("buy-price", 0);
-        double sellPrice = itemSection.getDouble("sell-price", 0);
+        double buyPrice, buyPriceMax;
+        Object buyPriceObj = itemSection.get("buy-price");
+        if (buyPriceObj instanceof String s && s.contains("~")) {
+            double[] range = PriceUtil.parsePriceRange(s);
+            buyPrice = range[0];
+            buyPriceMax = range[1];
+        } else {
+            buyPrice = itemSection.getDouble("buy-price", 0);
+            buyPriceMax = buyPrice;
+        }
+
+        double sellPrice, sellPriceMax;
+        Object sellPriceObj = itemSection.get("sell-price");
+        if (sellPriceObj instanceof String s && s.contains("~")) {
+            double[] range = PriceUtil.parsePriceRange(s);
+            sellPrice = range[0];
+            sellPriceMax = range[1];
+        } else {
+            sellPrice = itemSection.getDouble("sell-price", 0);
+            sellPriceMax = sellPrice;
+        }
         int buyPoints = itemSection.getInt("buy-points", 0);
         int stock = itemSection.getInt("stock", -1);
         String category = itemSection.getString("category", "misc");
@@ -712,12 +900,17 @@ public class ShopManager {
 
         // 创建新物品
         ShopItem shopItem = new ShopItem(id, itemKey, buyPrice, sellPrice, buyPoints, stock, category, slot, dailyLimit, components);
+        shopItem.setBuyPriceMax(buyPriceMax);
+        shopItem.setSellPriceMax(sellPriceMax);
         shopItem.setPlayerLimit(playerLimit);
         shopItem.setCommands(commands);
         shopItem.setConditions(conditions);
         shopItem.setGiveItem(giveItem);
         ItemStack item = ItemUtil.createItemFromKey(plugin, itemKey);
         if (item != null) {
+            if (!components.isEmpty()) {
+                item = ItemUtil.applyComponents(item, components);
+            }
             shopItem.setDisplayItem(item);
         }
 
@@ -765,10 +958,10 @@ public class ShopManager {
     }
 
     /**
-     * 获取玩家的交易记录（最近20次）
+     * 获取玩家的交易记录（最近20次，走并发只读池）
      */
     public void getPlayerTransactions(UUID playerUuid, java.util.function.Consumer<List<TransactionRecord>> callback) {
-        plugin.getDatabaseQueue().submit("getTransactions", conn -> {
+        plugin.getDatabaseQueue().submitRead("getTransactions", conn -> {
             List<TransactionRecord> records = new ArrayList<>();
             try (PreparedStatement ps = conn.prepareStatement(
                     "SELECT * FROM transactions WHERE player_uuid = ? ORDER BY timestamp DESC LIMIT 20")) {
@@ -851,29 +1044,28 @@ public class ShopManager {
                     return false; // 超过限额
                 }
 
-                // 4. 更新计数
-                // 根据数据库类型选择SQL语法
+                // 4. 更新计数（MySQL 用增量 UPSERT 防首次插入并发覆盖，H2 用 MERGE）
                 boolean isMySQL = plugin.getDatabaseManager().isMySQL();
-                String updateSql;
                 if (isMySQL) {
-                    updateSql = "INSERT INTO daily_limits (player_uuid, item_id, buy_count, last_date) VALUES (?, ?, ?, ?) " +
-                              "ON DUPLICATE KEY UPDATE buy_count = ?, last_date = ?";
-                } else {
-                    // H2: 使用 MERGE INTO ... KEY(...) 语法支持 UPSERT
-                    updateSql = "MERGE INTO daily_limits KEY(player_uuid, item_id) VALUES (?, ?, ?, ?)";
-                }
-
-                try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
-                    ps.setString(1, playerUuid.toString());
-                    ps.setString(2, itemId);
-                    ps.setInt(3, newCount);
-                    ps.setString(4, today);
-                    if (isMySQL) {
-                        ps.setInt(5, newCount);
-                        ps.setString(6, today);
+                    String updateSql = "INSERT INTO daily_limits (player_uuid, item_id, buy_count, last_date) VALUES (?, ?, ?, ?) " +
+                            "ON DUPLICATE KEY UPDATE buy_count = IF(last_date = VALUES(last_date), buy_count + VALUES(buy_count), VALUES(buy_count)), " +
+                            "last_date = VALUES(last_date)";
+                    try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
+                        ps.setString(1, playerUuid.toString());
+                        ps.setString(2, itemId);
+                        ps.setInt(3, amount);
+                        ps.setString(4, today);
+                        ps.executeUpdate();
                     }
-
-                    ps.executeUpdate();
+                } else {
+                    String updateSql = "MERGE INTO daily_limits (player_uuid, item_id, buy_count, last_date) KEY(player_uuid, item_id) VALUES (?, ?, ?, ?)";
+                    try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
+                        ps.setString(1, playerUuid.toString());
+                        ps.setString(2, itemId);
+                        ps.setInt(3, newCount);
+                        ps.setString(4, today);
+                        ps.executeUpdate();
+                    }
                 }
 
                 conn.commit();
@@ -892,7 +1084,7 @@ public class ShopManager {
     }
 
     private String getTodayString() {
-        return java.time.LocalDate.now().toString();
+        return TimeUtil.todayString();
     }
 
     /**
@@ -941,26 +1133,44 @@ public class ShopManager {
                                      java.util.function.Consumer<Boolean> callback) {
         plugin.getDatabaseQueue().submit("incrementPlayerLimit", conn -> {
             boolean isMySQL = plugin.getDatabaseManager().isMySQL();
-            String sql;
             if (isMySQL) {
-                sql = "INSERT INTO player_item_limits (player_uuid, item_id, buy_count) VALUES (?, ?, ?) " +
-                      "ON DUPLICATE KEY UPDATE buy_count = buy_count + ?";
-            } else {
-                sql = "MERGE INTO player_item_limits KEY(player_uuid, item_id) VALUES (?, ?, buy_count + ?)";
-            }
-
-            try (PreparedStatement ps = conn.prepareStatement(sql)) {
-                ps.setString(1, playerUuid.toString());
-                ps.setString(2, itemId);
-                if (isMySQL) {
+                String sql = "INSERT INTO player_item_limits (player_uuid, item_id, buy_count) VALUES (?, ?, ?) " +
+                        "ON DUPLICATE KEY UPDATE buy_count = buy_count + ?";
+                try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                    ps.setString(1, playerUuid.toString());
+                    ps.setString(2, itemId);
                     ps.setInt(3, amount);
                     ps.setInt(4, amount);
-                } else {
-                    ps.setInt(3, amount);
+                    ps.executeUpdate();
                 }
-                ps.executeUpdate();
-                return true;
+            } else {
+                conn.setAutoCommit(false);
+                try {
+                    int current = 0;
+                    try (PreparedStatement ps = conn.prepareStatement(
+                            "SELECT buy_count FROM player_item_limits WHERE player_uuid = ? AND item_id = ? FOR UPDATE")) {
+                        ps.setString(1, playerUuid.toString());
+                        ps.setString(2, itemId);
+                        try (ResultSet rs = ps.executeQuery()) {
+                            if (rs.next()) current = rs.getInt("buy_count");
+                        }
+                    }
+                    try (PreparedStatement ps = conn.prepareStatement(
+                            "MERGE INTO player_item_limits (player_uuid, item_id, buy_count) KEY(player_uuid, item_id) VALUES (?, ?, ?)")) {
+                        ps.setString(1, playerUuid.toString());
+                        ps.setString(2, itemId);
+                        ps.setInt(3, current + amount);
+                        ps.executeUpdate();
+                    }
+                    conn.commit();
+                } catch (SQLException e) {
+                    conn.rollback();
+                    throw e;
+                } finally {
+                    conn.setAutoCommit(true);
+                }
             }
+            return true;
         }, success -> {
             if (callback != null) callback.accept(true);
         }, error -> {
@@ -1022,7 +1232,7 @@ public class ShopManager {
      */
     public void cleanupOldData(int days, java.util.function.Consumer<int[]> callback) {
         long cutoffTime = System.currentTimeMillis() - (days * 24L * 60L * 60L * 1000L);
-        String cutoffDate = java.time.LocalDate.now().minusDays(days).toString();
+        String cutoffDate = TimeUtil.daysAgoString(days);
 
         plugin.getDatabaseQueue().submit("cleanupOldData", conn -> {
             int deletedTransactions = 0;
@@ -1262,7 +1472,7 @@ public class ShopManager {
             return result;
         }
 
-        String today = java.time.LocalDate.now().toString();
+        String today = TimeUtil.todayString();
         conn.setAutoCommit(false);
         try {
             for (Map.Entry<String, Double> request : limitedRequests.entrySet()) {
@@ -1271,16 +1481,15 @@ public class ShopManager {
                 String lookupId = resolveParentCategory(categoryId);
                 double limit = getCategoryDailySellLimit(categoryId);
 
-                String selectSql = isMySQL
-                    ? "SELECT sell_amount, last_date FROM category_daily_sell_limits WHERE player_uuid = ? AND category_id = ? FOR UPDATE"
-                    : "SELECT sell_amount, last_date FROM category_daily_sell_limits WHERE player_uuid = ? AND category_id = ?";
+                String selectSql = "SELECT sell_amount, last_date FROM category_daily_sell_limits WHERE player_uuid = ? AND category_id = ? FOR UPDATE";
                 double currentAmount = 0;
                 try (java.sql.PreparedStatement ps = conn.prepareStatement(selectSql)) {
                     ps.setString(1, playerUuid.toString());
                     ps.setString(2, lookupId);
-                    java.sql.ResultSet rs = ps.executeQuery();
-                    if (rs.next() && today.equals(rs.getString("last_date"))) {
-                        currentAmount = rs.getDouble("sell_amount");
+                    try (java.sql.ResultSet rs = ps.executeQuery()) {
+                        if (rs.next() && today.equals(rs.getString("last_date"))) {
+                            currentAmount = rs.getDouble("sell_amount");
+                        }
                     }
                 }
 
@@ -1289,24 +1498,26 @@ public class ShopManager {
                 result.put(categoryId, toReserve);
 
                 if (toReserve > 0) {
-                    double newAmount = currentAmount + toReserve;
-                    String upsertSql;
                     if (isMySQL) {
-                        upsertSql = "INSERT INTO category_daily_sell_limits (player_uuid, category_id, sell_amount, last_date) VALUES (?, ?, ?, ?) " +
-                                   "ON DUPLICATE KEY UPDATE sell_amount = ?, last_date = ?";
-                    } else {
-                        upsertSql = "MERGE INTO category_daily_sell_limits KEY(player_uuid, category_id) VALUES (?, ?, ?, ?)";
-                    }
-                    try (java.sql.PreparedStatement ps = conn.prepareStatement(upsertSql)) {
-                        ps.setString(1, playerUuid.toString());
-                        ps.setString(2, lookupId);
-                        ps.setDouble(3, newAmount);
-                        ps.setString(4, today);
-                        if (isMySQL) {
-                            ps.setDouble(5, newAmount);
-                            ps.setString(6, today);
+                        String upsertSql = "INSERT INTO category_daily_sell_limits (player_uuid, category_id, sell_amount, last_date) VALUES (?, ?, ?, ?) " +
+                                "ON DUPLICATE KEY UPDATE sell_amount = IF(last_date = VALUES(last_date), sell_amount + VALUES(sell_amount), VALUES(sell_amount)), " +
+                                "last_date = VALUES(last_date)";
+                        try (java.sql.PreparedStatement ps = conn.prepareStatement(upsertSql)) {
+                            ps.setString(1, playerUuid.toString());
+                            ps.setString(2, lookupId);
+                            ps.setDouble(3, toReserve);
+                            ps.setString(4, today);
+                            ps.executeUpdate();
                         }
-                        ps.executeUpdate();
+                    } else {
+                        String upsertSql = "MERGE INTO category_daily_sell_limits (player_uuid, category_id, sell_amount, last_date) KEY(player_uuid, category_id) VALUES (?, ?, ?, ?)";
+                        try (java.sql.PreparedStatement ps = conn.prepareStatement(upsertSql)) {
+                            ps.setString(1, playerUuid.toString());
+                            ps.setString(2, lookupId);
+                            ps.setDouble(3, currentAmount + toReserve);
+                            ps.setString(4, today);
+                            ps.executeUpdate();
+                        }
                     }
                 }
             }
@@ -1321,31 +1532,46 @@ public class ShopManager {
     }
 
     /**
+     * 同步回退分类出售额度（供 PlayerActionExecutor 工作线程直接调用）
+     */
+    public void rollbackCategorySellAmountsSync(java.util.UUID playerUuid, Map<String, Double> amountsToRollback) {
+        if (amountsToRollback == null || amountsToRollback.isEmpty()) return;
+        try (java.sql.Connection conn = plugin.getDatabaseManager().getConnection()) {
+            doRollbackCategorySellAmounts(conn, playerUuid, amountsToRollback);
+        } catch (java.sql.SQLException e) {
+            plugin.getLogger().warning("同步回退分类出售额度失败: " + e.getMessage());
+        }
+    }
+
+    /**
      * 回退分类出售额度（出售失败时调用，如经济系统错误）
      */
     public void rollbackCategorySellAmounts(java.util.UUID playerUuid, Map<String, Double> amountsToRollback) {
         if (amountsToRollback == null || amountsToRollback.isEmpty()) return;
 
         plugin.getDatabaseQueue().submit("rollbackCategorySellAmounts", conn -> {
-            String today = java.time.LocalDate.now().toString();
-            boolean isMySQL = plugin.getDatabaseManager().isMySQL();
+            doRollbackCategorySellAmounts(conn, playerUuid, amountsToRollback);
+            return null;
+        });
+    }
 
-            conn.setAutoCommit(false);
-            try {
-                for (Map.Entry<String, Double> entry : amountsToRollback.entrySet()) {
-                    String categoryId = entry.getKey();
-                    double rollbackAmount = entry.getValue();
-                    if (rollbackAmount <= 0) continue;
+    private void doRollbackCategorySellAmounts(java.sql.Connection conn, java.util.UUID playerUuid,
+                                               Map<String, Double> amountsToRollback) throws java.sql.SQLException {
+        String today = TimeUtil.todayString();
+        conn.setAutoCommit(false);
+        try {
+            for (Map.Entry<String, Double> entry : amountsToRollback.entrySet()) {
+                String categoryId = entry.getKey();
+                double rollbackAmount = entry.getValue();
+                if (rollbackAmount <= 0) continue;
 
-                    String lookupId = resolveParentCategory(categoryId);
+                String lookupId = resolveParentCategory(categoryId);
 
-                    String selectSql = isMySQL
-                        ? "SELECT sell_amount, last_date FROM category_daily_sell_limits WHERE player_uuid = ? AND category_id = ? FOR UPDATE"
-                        : "SELECT sell_amount, last_date FROM category_daily_sell_limits WHERE player_uuid = ? AND category_id = ?";
-                    try (java.sql.PreparedStatement ps = conn.prepareStatement(selectSql)) {
-                        ps.setString(1, playerUuid.toString());
-                        ps.setString(2, lookupId);
-                        java.sql.ResultSet rs = ps.executeQuery();
+                String selectSql = "SELECT sell_amount, last_date FROM category_daily_sell_limits WHERE player_uuid = ? AND category_id = ? FOR UPDATE";
+                try (java.sql.PreparedStatement ps = conn.prepareStatement(selectSql)) {
+                    ps.setString(1, playerUuid.toString());
+                    ps.setString(2, lookupId);
+                    try (java.sql.ResultSet rs = ps.executeQuery()) {
                         if (rs.next() && today.equals(rs.getString("last_date"))) {
                             double current = rs.getDouble("sell_amount");
                             double newAmount = Math.max(0, current - rollbackAmount);
@@ -1359,15 +1585,14 @@ public class ShopManager {
                         }
                     }
                 }
-                conn.commit();
-                return null;
-            } catch (java.sql.SQLException e) {
-                conn.rollback();
-                throw e;
-            } finally {
-                conn.setAutoCommit(true);
             }
-        });
+            conn.commit();
+        } catch (java.sql.SQLException e) {
+            conn.rollback();
+            throw e;
+        } finally {
+            conn.setAutoCommit(true);
+        }
     }
 
     /**

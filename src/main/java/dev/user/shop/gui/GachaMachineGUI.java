@@ -4,6 +4,7 @@ import dev.user.shop.FoliaShopPlugin;
 import dev.user.shop.gacha.GachaMachine;
 import dev.user.shop.gacha.GachaManager;
 import dev.user.shop.gacha.GachaReward;
+import dev.user.shop.util.FoliaSchedulerUtil;
 import dev.user.shop.util.ItemUtil;
 import dev.user.shop.util.MessageUtil;
 import org.bukkit.Material;
@@ -103,9 +104,9 @@ public class GachaMachineGUI extends AbstractGUI {
         ItemUtil.setLore(placeholder, List.of("§7加载中..."));
         setItem(20, placeholder, p -> p.sendMessage("§c正在加载，请稍候..."));
 
-        plugin.getGachaManager().getMilepostProgress(player.getUniqueId(), machine.getId(), info -> {
-            plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
-                if (!player.isOnline() || player.getOpenInventory().getTopInventory() != inventory) return;
+        plugin.getGachaManager().getMilepostProgress(player.getUniqueId(), machine.getId(), info ->
+            FoliaSchedulerUtil.runOnPlayer(plugin, player, () -> {
+                if (player.getOpenInventory().getTopInventory() != inventory) return;
 
                 ItemStack btn;
                 if (info.hasAvailable()) {
@@ -145,8 +146,8 @@ public class GachaMachineGUI extends AbstractGUI {
                 } else {
                     setItem(20, btn, p -> p.sendMessage("§7自选次数不足，继续抽奖积攒次数吧！"));
                 }
-            });
-        });
+            })
+        );
     }
 
     private void startGacha(Player player) {

@@ -4,7 +4,9 @@ import dev.user.shop.FoliaShopPlugin;
 import dev.user.shop.gacha.GachaMachine;
 import dev.user.shop.gacha.GachaManager;
 import dev.user.shop.gacha.GachaReward;
+import dev.user.shop.util.FoliaSchedulerUtil;
 import dev.user.shop.util.ItemUtil;
+import dev.user.shop.util.PlayerDeliveryUtil;
 import dev.user.shop.util.MessageUtil;
 import org.bukkit.Material;
 import org.bukkit.entity.Player;
@@ -118,48 +120,49 @@ public class GachaPickGUI extends AbstractGUI {
         plugin.getGachaManager().usePick(
             player.getUniqueId(), machine.getId(), reward, player.getName(),
             success -> {
-                plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
-                    if (!player.isOnline()) return;
-
-                    if (success) {
-                        // 发放物品
-                        ItemStack giveItem = reward.getDisplayItem();
-                        if (giveItem != null) {
-                            giveItem = giveItem.clone();
-                            giveItem.setAmount(reward.getAmount());
-                            if (player.getInventory().firstEmpty() == -1) {
-                                player.getWorld().dropItemNaturally(player.getLocation(), giveItem);
-                                player.sendMessage("§e背包已满，物品已掉落在地上！");
-                            } else {
-                                player.getInventory().addItem(giveItem);
-                            }
-                        }
-
-                        player.sendMessage("§a§l[自选] §7你选择了 §f" + reward.getPlainDisplayName());
-                        player.closeInventory();
-
-                        // 刷新扭蛋机界面
-                        TargetedBookMachineGUI.openFor(plugin, player, machine);
+                if (success) {
+                    ItemStack giveItem = reward.getDisplayItem();
+                    if (giveItem != null) {
+                        giveItem = giveItem.clone();
+                        giveItem.setAmount(reward.getAmount());
+                        PlayerDeliveryUtil.deliverItemOrStore(
+                                plugin, player.getUniqueId(), giveItem,
+                                reward.getItemKey(), reward.getPlainDisplayName(),
+                                PlayerDeliveryUtil.REASON_RETURN, null,
+                                () -> {
+                                    player.sendMessage("§a§l[自选] §7你选择了 §f" + reward.getPlainDisplayName());
+                                    player.closeInventory();
+                                    TargetedBookMachineGUI.openFor(plugin, player, machine);
+                                }
+                        );
                     } else {
+                        FoliaSchedulerUtil.runOnPlayer(plugin, player, () -> {
+                            player.sendMessage("§a§l[自选] §7你选择了 §f" + reward.getPlainDisplayName());
+                            player.closeInventory();
+                            TargetedBookMachineGUI.openFor(plugin, player, machine);
+                        });
+                    }
+                } else {
+                    FoliaSchedulerUtil.runOnPlayer(plugin, player, () -> {
                         player.sendMessage("§c自选失败，可用次数不足或发生错误");
                         player.closeInventory();
                         TargetedBookMachineGUI.openFor(plugin, player, machine);
-                    }
-                });
+                    });
+                }
             }
         );
     }
 
     private void refresh() {
-        plugin.getGachaManager().getMilepostProgress(player.getUniqueId(), machine.getId(), info -> {
-            plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
-                if (!player.isOnline() || player.getOpenInventory().getTopInventory() != inventory) return;
+        plugin.getGachaManager().getMilepostProgress(player.getUniqueId(), machine.getId(), info ->
+            FoliaSchedulerUtil.runOnPlayer(plugin, player, () -> {
+                if (player.getOpenInventory().getTopInventory() != inventory) return;
                 this.milepostInfo = info;
                 inventory.clear();
                 actions.clear();
                 initialize();
                 player.updateInventory();
-            });
-        });
+            })
+        );
     }
 }

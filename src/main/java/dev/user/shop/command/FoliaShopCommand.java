@@ -4,6 +4,7 @@ import dev.user.shop.FoliaShopPlugin;
 import dev.user.shop.gacha.GachaBlockBinding;
 import dev.user.shop.gui.MainMenuGUI;
 import dev.user.shop.gui.ShopAdminGUI;
+import dev.user.shop.util.FoliaSchedulerUtil;
 import dev.user.shop.util.MessageUtil;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
@@ -101,6 +102,17 @@ public class FoliaShopCommand implements CommandExecutor, TabCompleter {
                     return true;
                 }
                 new dev.user.shop.gui.GachaMainGUI(plugin, player).open();
+            }
+            case "returns" -> {
+                if (!(sender instanceof Player player)) {
+                    sender.sendMessage(Component.text("此命令只能由玩家执行。").color(NamedTextColor.RED));
+                    return true;
+                }
+                if (!player.hasPermission("foliashop.use") && !player.hasPermission("foliashop.globalshop.use")) {
+                    player.sendMessage(plugin.getShopConfig().getComponent("no-permission"));
+                    return true;
+                }
+                new dev.user.shop.gui.GlobalShopReturnsGUI(plugin, player).open();
             }
             case "globalshop" -> {
                 if (!(sender instanceof Player player)) {
@@ -271,6 +283,7 @@ public class FoliaShopCommand implements CommandExecutor, TabCompleter {
                 completions.add("gacha");
                 completions.add("collect");
                 completions.add("pick");
+                completions.add("returns");
                 completions.add("globalshop");
             }
             if (sender.hasPermission("foliashop.admin")) {
@@ -426,6 +439,7 @@ public class FoliaShopCommand implements CommandExecutor, TabCompleter {
         sender.sendMessage("§e/foliashop shop §7- 打开商店");
         sender.sendMessage("§e/foliashop sell §7- 打开出售界面");
         sender.sendMessage("§e/foliashop gacha §7- 打开扭蛋");
+        sender.sendMessage("§e/foliashop returns §7- 查看待领取物品/收益");
         sender.sendMessage("§e/foliashop globalshop §7- 打开全球商店");
         sender.sendMessage("§e/foliashop globalshop sell §7- 上架物品");
         sender.sendMessage("§e/foliashop globalshop manage §7- 我的上架");
@@ -462,10 +476,8 @@ public class FoliaShopCommand implements CommandExecutor, TabCompleter {
 
         player.sendMessage(plugin.getShopConfig().getComponent("collect-checking"));
 
-        plugin.getGachaManager().getCollectionProgress(player.getUniqueId(), collSet, progress -> {
-            plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
-                if (!player.isOnline()) return;
-
+        plugin.getGachaManager().getCollectionProgress(player.getUniqueId(), collSet, progress ->
+            FoliaSchedulerUtil.runOnPlayer(plugin, player, () -> {
                 if (!collSet.isComplete(progress)) {
                     int collected = collSet.getCollectedCount(progress);
                     int required = collSet.getRequiredCount();
@@ -475,10 +487,8 @@ public class FoliaShopCommand implements CommandExecutor, TabCompleter {
                     return;
                 }
 
-                plugin.getGachaManager().claimCollection(player.getUniqueId(), collectionId, success -> {
-                    plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
-                        if (!player.isOnline()) return;
-
+                plugin.getGachaManager().claimCollection(player.getUniqueId(), collectionId, success ->
+                    FoliaSchedulerUtil.runOnPlayer(plugin, player, () -> {
                         if (success) {
                             player.sendMessage(plugin.getShopConfig().getComponent("collect-claim-success",
                                 MessageUtil.Placeholder.text("name", collSet.getName())));
@@ -486,10 +496,10 @@ public class FoliaShopCommand implements CommandExecutor, TabCompleter {
                         } else {
                             player.sendMessage(plugin.getShopConfig().getComponent("collect-claim-fail"));
                         }
-                    });
-                });
-            });
-        });
+                    })
+                );
+            })
+        );
     }
 
     private void handleCleanCommand(CommandSender sender, String[] args) {
@@ -893,16 +903,15 @@ public class FoliaShopCommand implements CommandExecutor, TabCompleter {
             return;
         }
 
-        plugin.getGachaManager().getMilepostProgress(player.getUniqueId(), machineId, info -> {
-            plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
-                if (!player.isOnline()) return;
+        plugin.getGachaManager().getMilepostProgress(player.getUniqueId(), machineId, info ->
+            FoliaSchedulerUtil.runOnPlayer(plugin, player, () -> {
                 if (!info.hasAvailable()) {
                     player.sendMessage("§c自选次数不足，继续抽奖积攒次数吧！");
                     player.sendMessage("§7当前进度: §e" + info.getTotalDraws() + "§7/§e" + info.getInterval() + " §7次 | 可用自选: §e" + info.getAvailablePicks());
                     return;
                 }
                 new dev.user.shop.gui.GachaPickGUI(plugin, player, machine, info).open();
-            });
-        });
+            })
+        );
     }
 }

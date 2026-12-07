@@ -3,6 +3,7 @@ package dev.user.shop.gui;
 import dev.user.shop.FoliaShopPlugin;
 import dev.user.shop.shop.ShopItem;
 import dev.user.shop.shop.ShopManager;
+import dev.user.shop.util.FoliaSchedulerUtil;
 import dev.user.shop.util.ItemUtil;
 import org.bukkit.Material;
 import org.bukkit.entity.Player;
@@ -24,13 +25,13 @@ public class ShopAdminGUI extends AbstractGUI {
     @Override
     protected void initialize() {
         fillBorder();
-        // 打开管理界面时先从数据库刷新库存（跨服同步）
-        plugin.getShopManager().refreshAllStocksFromDatabase(count -> {
-            // 在主线程刷新界面
-            plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
+        // 打开管理界面时先从数据库刷新库存（跨服同步），在玩家区域线程刷新界面
+        plugin.getShopManager().refreshAllStocksFromDatabase(count ->
+            FoliaSchedulerUtil.runOnPlayer(plugin, player, () -> {
+                if (player.getOpenInventory().getTopInventory() != inventory) return;
                 loadPage();
-            });
-        });
+            })
+        );
     }
 
     private void loadPage() {

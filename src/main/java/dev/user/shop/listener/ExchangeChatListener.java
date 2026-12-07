@@ -4,6 +4,7 @@ import dev.user.shop.FoliaShopPlugin;
 import dev.user.shop.economy.ExchangeSession;
 import dev.user.shop.economy.ExchangeSessionManager;
 import dev.user.shop.economy.PlayerPointsManager;
+import dev.user.shop.util.FoliaSchedulerUtil;
 import io.papermc.paper.event.player.AsyncChatEvent;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.entity.Player;
@@ -65,11 +66,11 @@ public class ExchangeChatListener implements Listener {
         // 移除 session（一次性使用）
         sessionManager.removeSession(player.getUniqueId());
 
-        // 执行兑换（在全局区域线程）
-        plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
-            if (!player.isOnline()) return;
-            handleExchange(player, points);
-        });
+        // 通过 PlayerActionExecutor 按 UUID 串行执行兑换（不阻塞 GlobalRegionScheduler，且与商店点券购买互斥）
+        java.util.UUID playerUuid = player.getUniqueId();
+        String playerName = player.getName();
+        plugin.getPlayerActionExecutor().submit(playerUuid, "exchange:" + points, () ->
+                handleExchange(playerUuid, playerName, points));
     }
 
     /**
@@ -95,23 +96,25 @@ public class ExchangeChatListener implements Listener {
     }
 
     /**
-     * 执行兑换逻辑
+     * 执行兑换逻辑（在 PlayerActionExecutor 工作线程按 UUID 串行执行）
      * 先扣点券，扣成功后发金币，发金币失败则回滚点券
      */
-    private void handleExchange(Player player, int points) {
+    private void handleExchange(java.util.UUID playerUuid, String playerName, int points) {
         PlayerPointsManager ppManager = plugin.getPlayerPointsManager();
 
         // 1. 检查点券余额
-        if (!ppManager.hasEnoughPoints(player, points)) {
-            int balance = ppManager.getPoints(player);
-            player.sendMessage("§c点券不足！你只有 §e" + balance + " §c点券");
+        int balance = ppManager.getPoints(playerUuid);
+        if (balance < points) {
+            FoliaSchedulerUtil.runOnPlayer(plugin, playerUuid,
+                    p -> p.sendMessage("§c点券不足！你只有 §e" + balance + " §c点券"), null);
             return;
         }
 
         // 2. 扣除点券（先扣）
-        boolean taken = ppManager.takePoints(player, points);
+        boolean taken = ppManager.takePoints(playerUuid, points);
         if (!taken) {
-            player.sendMessage("§c扣除点券失败，请稍后再试");
+            FoliaSchedulerUtil.runOnPlayer(plugin, playerUuid,
+                    p -> p.sendMessage("§c扣除点券失败，请稍后再试"), null);
             return;
         }
 
@@ -119,22 +122,25 @@ public class ExchangeChatListener implements Listener {
         double rate = plugin.getShopConfig().getExchangeRate();
         double coins = points * rate;
 
-        boolean deposited = plugin.getEconomyManager().deposit(player, coins);
+        boolean deposited = plugin.getEconomyManager().deposit(playerUuid, playerName, coins);
         if (!deposited) {
             // 发金币失败，回滚点券
-            boolean rolledBack = ppManager.givePoints(player, points);
+            boolean rolledBack = ppManager.givePoints(playerUuid, points);
             if (!rolledBack) {
-                plugin.getLogger().warning("点券兑换回滚失败！玩家: " + player.getName() + "，点券: " + points);
+                plugin.getLogger().severe("点券兑换回滚失败！玩家: " + playerName + "，点券: " + points);
             }
-            player.sendMessage("§c兑换失败，请稍后再试");
+            FoliaSchedulerUtil.runOnPlayer(plugin, playerUuid,
+                    p -> p.sendMessage("§c兑换失败，请稍后再试"), null);
             return;
         }
 
         // 4. 成功
         String currencyName = plugin.getShopConfig().getCurrencyName();
-        player.sendMessage("§a§l兑换成功！");
-        player.sendMessage("§7消耗 §e" + points + " §7点券 → 获得 §e" + String.format("%.0f", coins) + " " + currencyName);
+        FoliaSchedulerUtil.runOnPlayer(plugin, playerUuid, p -> {
+            p.sendMessage("§a§l兑换成功！");
+            p.sendMessage("§7消耗 §e" + points + " §7点券 → 获得 §e" + String.format("%.0f", coins) + " " + currencyName);
+        }, null);
 
-        plugin.getLogger().info("[点券兑换] " + player.getName() + ": " + points + " 点券 → " + coins + " " + currencyName);
+        plugin.getLogger().info("[点券兑换] " + playerName + ": " + points + " 点券 → " + coins + " " + currencyName);
     }
 }

@@ -15,6 +15,9 @@ database:
   # - mysql: 远程数据库，适合多服务器共享数据
   type: h2
 
+  # 逻辑日期时区（留空则使用系统默认时区；多服部署建议统一填如 "Asia/Shanghai"）
+  timezone: ""
+
   # MySQL 设置（仅当 type 为 mysql 时有效）
   mysql:
     host: localhost
@@ -269,3 +272,6 @@ globalshop:
 
   # 过期物品保留天数（超过后自动清理数据库记录）
   expired-retain-days: 30
+
+  # 是否由本服执行全球商店过期扫描与历史清理（多服部署可只在大厅/主服开启，默认开启）
+  maintenance-enabled: true

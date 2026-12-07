@@ -2,6 +2,7 @@ package dev.user.shop.gui;
 
 import dev.user.shop.FoliaShopPlugin;
 import dev.user.shop.shop.ShopManager;
+import dev.user.shop.util.FoliaSchedulerUtil;
 import dev.user.shop.util.ItemUtil;
 import dev.user.shop.util.MessageUtil;
 import org.bukkit.Material;
@@ -144,16 +145,16 @@ public class ShopCategoryGUI extends AbstractGUI {
                 // 异步加载点券余额
                 final ItemStack btn = exchangeBtn;
                 final int exchangeSlot = targetSlot;
-                plugin.getPlayerPointsManager().getPointsAsync(player, points -> {
-                    plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
-                        if (!player.isOnline() || player.getOpenInventory().getTopInventory() != inventory) return;
+                plugin.getPlayerPointsManager().getPointsAsync(player, points ->
+                    FoliaSchedulerUtil.runOnPlayer(plugin, player, () -> {
+                        if (player.getOpenInventory().getTopInventory() != inventory) return;
                         lore.add("§7你的点券: §e" + points);
                         lore.add("");
                         lore.add("§a点击进行兑换");
                         ItemUtil.setLore(btn, new ArrayList<>(lore));
                         inventory.setItem(exchangeSlot, btn);
-                    });
-                });
+                    })
+                );
                 ItemUtil.setLore(exchangeBtn, lore);
                 setItem(targetSlot, exchangeBtn, p -> {
                     p.closeInventory();

@@ -294,6 +294,8 @@ public class ShopItemsGUI extends AbstractGUI {
                 refreshItemDisplay(shopItem);
             } else {
                 player.sendMessage(Component.text(result.message).color(NamedTextColor.RED));
+                // 失败时（如 DB 库存同步为更小值）也刷新显示，避免界面展示过期库存
+                refreshItemDisplay(shopItem);
             }
         });
     }
@@ -302,6 +304,7 @@ public class ShopItemsGUI extends AbstractGUI {
      * 刷新指定商品的显示（更新库存等信息）
      */
     private void refreshItemDisplay(ShopItem shopItem) {
+        if (!player.isOnline() || player.getOpenInventory().getTopInventory() != inventory) return;
         // 找到该商品所在的槽位
         for (java.util.Map.Entry<Integer, ShopItem> entry : slotToItem.entrySet()) {
             if (entry.getValue().getId().equals(shopItem.getId())) {

@@ -1,82 +1,74 @@
 package dev.user.shop.shop;
 
 import dev.user.shop.FoliaShopPlugin;
+import dev.user.shop.util.FoliaSchedulerUtil;
+import dev.user.shop.util.PlayerDeliveryUtil;
+import dev.user.shop.util.PriceUtil;
+import dev.user.shop.util.TimeUtil;
+import me.yic.xconomy.api.XConomyAPI;
 import org.black_ixx.playerpoints.PlayerPoints;
 import org.black_ixx.playerpoints.PlayerPointsAPI;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 
+import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.HashMap;
-import java.util.Map;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.*;
 import java.util.function.Consumer;
 
 /**
- * 购买事务管理器
- * 统一处理商店购买流程，确保原子性和线程安全
+ * 普通商店购买事务管理器。
+ * <p>
+ * 第一性原理协议：
+ * 1. 通过 {@link dev.user.shop.util.PlayerActionExecutor} 按玩家 UUID 串行、跨玩家并行执行；
+ * 2. 数据库为非 autoFill 商品库存与限购的唯一真相源（不再信赖内存 stock == -1 跳过 DB 校验）；
+ * 3. 事务顺序严格为：全部 DB 校验与写入（限购递增 + 库存扣减）→ 外部钱包扣款（金币 + 点券）→ DB commit；
+ *    任何一步失败均保证回滚或全额补偿退款/退点券；
+ * 4. 成交后物品投递走 {@link PlayerDeliveryUtil}，玩家离线/切服/满包自动落入待领取邮箱，绝不吞货。
  */
 public class PurchaseManager {
 
     private final FoliaShopPlugin plugin;
-    private final me.yic.xconomy.api.XConomyAPI xconomyAPI;
+    private final XConomyAPI xconomyAPI;
     private final PlayerPointsAPI playerPointsAPI;
-
-    // 购买任务队列（单线程执行，保证顺序和原子性）
-    private final BlockingQueue<PurchaseTask> taskQueue;
-    private final ExecutorService executor;
-    private volatile boolean running = true;
 
     public PurchaseManager(FoliaShopPlugin plugin) {
         this.plugin = plugin;
-        this.xconomyAPI = plugin.getEconomyManager().isEnabled() ?
-            new me.yic.xconomy.api.XConomyAPI() : null;
+        this.xconomyAPI = plugin.getEconomyManager().isEnabled()
+                ? plugin.getEconomyManager().getAPI()
+                : null;
 
         PlayerPoints pp = PlayerPoints.getInstance();
         this.playerPointsAPI = (pp != null && pp.getAPI() != null) ? pp.getAPI() : null;
-
-        this.taskQueue = new LinkedBlockingQueue<>();
-        this.executor = Executors.newSingleThreadExecutor(r -> {
-            Thread t = new Thread(r, "FoliaShop-Purchase-Queue");
-            t.setDaemon(true);
-            return t;
-        });
-
-        startProcessing();
-    }
-
-    private void startProcessing() {
-        executor.submit(() -> {
-            while (running || !taskQueue.isEmpty()) {
-                try {
-                    PurchaseTask task = taskQueue.poll(100, TimeUnit.MILLISECONDS);
-                    if (task != null) {
-                        processPurchase(task);
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    break;
-                } catch (Exception e) {
-                    plugin.getLogger().severe("购买处理异常: " + e.getMessage());
-                    e.printStackTrace();
-                }
-            }
-        });
     }
 
     /**
-     * 提交购买请求
+     * 提交购买请求（应在玩家区域线程调用，同步完成权限条件预检）。
      */
     public void submitPurchase(Player player, ShopItem shopItem, int amount,
                                Consumer<PurchaseResult> callback) {
-        if (!running) {
+        if (!plugin.getPlayerActionExecutor().isRunning()) {
             callback.accept(new PurchaseResult(false, "商店系统已关闭", null, 0, 0, 0));
             return;
+        }
+        if (amount <= 0) {
+            callback.accept(new PurchaseResult(false, "购买数量必须大于 0", null, 0, 0, 0));
+            return;
+        }
+
+        // 在玩家区域线程同步检查购买条件（避免跨线程读权限状态，同时快速失败）
+        if (shopItem.hasConditions()) {
+            String failedCondition = checkConditions(player, shopItem.getConditions());
+            if (failedCondition != null) {
+                callback.accept(new PurchaseResult(false, "不满足购买条件: " + failedCondition, null, 0, 0, 0));
+                return;
+            }
         }
 
         PurchaseTask task = new PurchaseTask(
@@ -87,207 +79,180 @@ public class PurchaseManager {
             callback
         );
 
-        try {
-            if (!taskQueue.offer(task, 5, TimeUnit.SECONDS)) {
-                callback.accept(new PurchaseResult(false, "购买队列已满，请稍后再试", null, 0, 0, 0));
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            callback.accept(new PurchaseResult(false, "提交购买请求被中断", null, 0, 0, 0));
+        boolean accepted = plugin.getPlayerActionExecutor().submit(
+                player.getUniqueId(),
+                "shop:buy:" + shopItem.getId(),
+                () -> processPurchase(task)
+        );
+        if (!accepted) {
+            callback.accept(new PurchaseResult(false, "商店系统已关闭", null, 0, 0, 0));
         }
     }
 
-    /**
-     * 处理单个购买任务
-     */
     private void processPurchase(PurchaseTask task) {
         Player player = plugin.getServer().getPlayer(task.playerUuid);
         if (player == null || !player.isOnline()) {
-            sendCallback(player, task.callback, new PurchaseResult(false, "玩家已离线", null, 0, 0, 0));
+            sendCallback(task, new PurchaseResult(false, "玩家已离线", null, 0, 0, 0));
             return;
         }
 
         ShopItem shopItem = task.shopItem;
         int amount = task.amount;
 
-        // 计算总费用
         double unitBuyPrice = shopItem.hasRandomBuyPrice()
-            ? dev.user.shop.util.PriceUtil.computeDailyPrice(task.playerUuid, shopItem.getId(), shopItem.getBuyPrice(), shopItem.getBuyPriceMax())
+            ? PriceUtil.computeDailyPrice(task.playerUuid, shopItem.getId(), shopItem.getBuyPrice(), shopItem.getBuyPriceMax())
             : shopItem.getBuyPrice();
         double totalCost = unitBuyPrice * amount;
         int totalPoints = shopItem.getBuyPoints() * amount;
 
+        // 1. 只读预检余额（不占数据库连接与行锁）
+        if (totalCost > 0) {
+            if (xconomyAPI == null) {
+                sendCallback(task, new PurchaseResult(false, "经济系统未启用", null, 0, 0, 0));
+                return;
+            }
+            double balance = getPlayerBalance(task.playerUuid);
+            if (balance < totalCost) {
+                sendCallback(task, new PurchaseResult(false,
+                    String.format("金币不足，需要 %.2f，拥有 %.2f", totalCost, balance),
+                    null, 0, 0, 0));
+                return;
+            }
+        }
+        if (totalPoints > 0) {
+            if (playerPointsAPI == null) {
+                sendCallback(task, new PurchaseResult(false, "点券系统未启用", null, 0, 0, 0));
+                return;
+            }
+            int points = playerPointsAPI.look(task.playerUuid);
+            if (points < totalPoints) {
+                sendCallback(task, new PurchaseResult(false,
+                    String.format("点券不足，需要 %d，拥有 %d", totalPoints, points),
+                    null, 0, 0, 0));
+                return;
+            }
+        }
+
+        boolean isMySQL = plugin.getDatabaseManager().isMySQL();
+        String today = TimeUtil.todayString();
+
         Connection conn = null;
+        boolean moneyDeducted = false;
+        boolean pointsDeducted = false;
         try {
-            // 1. 先检查 conditions（如有）
-            if (shopItem.hasConditions()) {
-                String failedCondition = checkConditions(player, shopItem.getConditions());
-                if (failedCondition != null) {
-                    sendCallback(player, task.callback, new PurchaseResult(false, "不满足购买条件: " + failedCondition, null, 0, 0, 0));
-                    return;
-                }
-            }
-
-            // 2. 检查金币余额（只读，无副作用）
-            if (totalCost > 0) {
-                if (xconomyAPI == null) {
-                    sendCallback(player, task.callback, new PurchaseResult(false, "经济系统未启用", null, 0, 0, 0));
-                    return;
-                }
-                double balance = getPlayerBalance(player);
-                if (balance < totalCost) {
-                    sendCallback(player, task.callback, new PurchaseResult(false,
-                        String.format("金币不足，需要 %.2f，拥有 %.2f", totalCost, balance),
-                        null, 0, 0, 0));
-                    return;
-                }
-            }
-
-            // 3. 检查点券余额（只读，无副作用）
-            if (totalPoints > 0) {
-                if (playerPointsAPI == null) {
-                    sendCallback(player, task.callback, new PurchaseResult(false, "点券系统未启用", null, 0, 0, 0));
-                    return;
-                }
-                int points = playerPointsAPI.look(player.getUniqueId());
-                if (points < totalPoints) {
-                    sendCallback(player, task.callback, new PurchaseResult(false,
-                        String.format("点券不足，需要 %d，拥有 %d", totalPoints, points),
-                        null, 0, 0, 0));
-                    return;
-                }
-            }
-
-            // 5. 确认货币足够后，开始数据库事务并扣减库存
             conn = plugin.getDatabaseManager().getConnection();
             conn.setAutoCommit(false);
 
-            // 4. 检查玩家每日购买限额（daily-limit）
+            // 2. 事务内校验并预写每日限购（在外部扣款前完成所有 DB 写入，避免扣款后 SQL 异常）
             if (shopItem.hasDailyLimit()) {
-                int remaining = getDailyLimitRemaining(conn, player.getUniqueId(), shopItem.getId(), shopItem.getDailyLimit());
-                if (remaining < amount) {
-                    conn.close();
-                    conn = null;
-                    sendCallback(player, task.callback, new PurchaseResult(false,
+                int remaining = tryIncrementDailyLimit(conn, isMySQL, task.playerUuid, shopItem.getId(),
+                        amount, shopItem.getDailyLimit(), today);
+                if (remaining >= 0) {
+                    conn.rollback();
+                    sendCallback(task, new PurchaseResult(false,
                         String.format("今日购买限额已满，剩余可购买 %d 个", remaining),
                         null, 0, 0, 0));
                     return;
                 }
             }
 
-            // 5. 检查玩家终身购买限额（player-limit）
+            // 3. 事务内校验并预写终身限购（兼容 MySQL & H2）
             if (shopItem.hasPlayerLimit()) {
-                int remaining = getPlayerLimitRemaining(conn, player.getUniqueId(), shopItem.getId(), shopItem.getPlayerLimit());
-                if (remaining < amount) {
-                    conn.close();
-                    conn = null;
-                    sendCallback(player, task.callback, new PurchaseResult(false,
+                int remaining = tryIncrementPlayerLimit(conn, isMySQL, task.playerUuid, shopItem.getId(),
+                        amount, shopItem.getPlayerLimit());
+                if (remaining >= 0) {
+                    conn.rollback();
+                    sendCallback(task, new PurchaseResult(false,
                         String.format("您已购买过该物品，剩余可购买 %d 个", remaining),
                         null, 0, 0, 0));
                     return;
                 }
             }
 
-            int actualAmount;
-            if (shopItem.hasUnlimitedStock()) {
-                // 无限库存（含 namespace 自动填充物品，无 DB 行）：不扣减库存，按请求数量成交
-                actualAmount = amount;
-            } else {
-                actualAmount = atomicReduceStock(conn, shopItem.getId(), amount);
-                if (actualAmount == 0) {
-                    conn.rollback();
-                    sendCallback(player, task.callback, new PurchaseResult(false, "库存不足", null, 0, 0, 0));
-                    return;
-                }
-            }
-            // 调整实际购买数量
-            if (actualAmount != amount) {
-                totalCost = unitBuyPrice * actualAmount;
-                totalPoints = shopItem.getBuyPoints() * actualAmount;
-
-                // 重新检查货币（因为数量变了）
-                if (totalCost > 0 && getPlayerBalance(player) < totalCost) {
-                    conn.rollback();
-                    sendCallback(player, task.callback, new PurchaseResult(false, "金币不足（库存调整后）", null, 0, 0, 0));
-                    return;
-                }
-                if (totalPoints > 0 && playerPointsAPI.look(player.getUniqueId()) < totalPoints) {
-                    conn.rollback();
-                    sendCallback(player, task.callback, new PurchaseResult(false, "点券不足（库存调整后）", null, 0, 0, 0));
-                    return;
-                }
-            }
-
-            // 4. 扣除金币
-            if (totalCost > 0) {
-                boolean success = deductMoney(player, totalCost);
-                if (!success) {
-                    conn.rollback();
-                    sendCallback(player, task.callback, new PurchaseResult(false, "扣除金币失败", null, 0, 0, 0));
-                    return;
-                }
-            }
-
-            // 5. 扣除点券
-            if (totalPoints > 0) {
-                boolean success = playerPointsAPI.take(player.getUniqueId(), totalPoints);
-                if (!success) {
-                    // 回滚金币
-                    if (totalCost > 0) {
-                        returnMoney(player, totalCost);
+            // 4. 库存校验与扣减（DB 为唯一真相源；仅 autoFill 内存商品无 DB 行）
+            Integer latestStock = null;
+            if (!shopItem.isAutoFill()) {
+                StockDeduction deduction = atomicReduceStock(conn, shopItem.getId(), amount);
+                if (!deduction.success()) {
+                    if (deduction.observedStock() != null) {
+                        shopItem.setStock(deduction.observedStock());
                     }
                     conn.rollback();
-                    sendCallback(player, task.callback, new PurchaseResult(false, "扣除点券失败", null, 0, 0, 0));
+                    sendCallback(task, new PurchaseResult(false, deduction.failReason(), null, 0, 0, 0));
+                    return;
+                }
+                latestStock = deduction.observedStock();
+            }
+
+            // 5. 所有 DB 写入与校验已成功并持锁，执行外部钱包扣款
+            if (totalCost > 0) {
+                moneyDeducted = chargeMoney(xconomyAPI, task.playerUuid, task.playerName, totalCost);
+                if (!moneyDeducted) {
+                    conn.rollback();
+                    sendCallback(task, new PurchaseResult(false, "扣除金币失败", null, 0, 0, 0));
                     return;
                 }
             }
 
-            // 6. 增加玩家每日购买计数
-            if (shopItem.hasDailyLimit()) {
-                incrementDailyLimit(conn, player.getUniqueId(), shopItem.getId(), actualAmount);
+            if (totalPoints > 0) {
+                pointsDeducted = chargePoints(playerPointsAPI, task.playerUuid, totalPoints);
+                if (!pointsDeducted) {
+                    if (moneyDeducted) {
+                        boolean refunded = refundMoney(xconomyAPI, task.playerUuid, task.playerName, totalCost);
+                        if (!refunded) {
+                            plugin.getLogger().severe("[商店购买] 点券扣款失败后退还金币失败! player=" + task.playerName
+                                    + " item=" + shopItem.getId() + " cost=" + totalCost);
+                        }
+                        moneyDeducted = false;
+                    }
+                    conn.rollback();
+                    sendCallback(task, new PurchaseResult(false, "扣除点券失败", null, 0, 0, 0));
+                    return;
+                }
             }
 
-            // 7. 增加玩家终身购买计数
-            if (shopItem.hasPlayerLimit()) {
-                incrementPlayerLimit(conn, player.getUniqueId(), shopItem.getId(), actualAmount);
+            // 6. 提交事务；若 commit 异常则全额补偿已扣的金币和点券
+            try {
+                conn.commit();
+            } catch (Exception commitEx) {
+                compensateCharges(task, moneyDeducted ? totalCost : 0, pointsDeducted ? totalPoints : 0, commitEx);
+                moneyDeducted = false;
+                pointsDeducted = false;
+                throw commitEx;
             }
 
-            // 提交库存事务
-            conn.commit();
+            // 7. 提交成功：刷新本服内存库存缓存（即使从无限改为有限也能立即同步）
+            if (latestStock != null) {
+                shopItem.setStock(latestStock);
+            }
 
-            // 7. 在玩家 EntityScheduler 中给予物品
-            final int finalAmount = actualAmount;
-            final double finalCost = totalCost;
-            final int finalPoints = totalPoints;
-            final ItemStack itemToGive = shopItem.getDisplayItem().clone();
-            itemToGive.setAmount(finalAmount);
+            // 8. 交易日志无条件记录（不因玩家随后离线而丢日志）
+            logTransaction(task.playerUuid, task.playerName, shopItem.getId(),
+                    shopItem.getItemKey(), amount, totalCost, totalPoints);
 
-            // 获取 commands 用于回调内执行
-            final java.util.List<String> commandsToExecute = shopItem.hasCommands() ?
-                new java.util.ArrayList<>(shopItem.getCommands()) : null;
+            // 9. 控制台命令（全局区域线程）
+            if (shopItem.hasCommands()) {
+                List<String> commandsToExecute = new ArrayList<>(shopItem.getCommands());
+                executeCommands(task.playerName, commandsToExecute);
+            }
 
-            player.getScheduler().execute(plugin, () -> {
-                // 给予物品（如有）
-                if (shopItem.isGiveItem()) {
-                    giveItemsToPlayer(player, itemToGive);
-                }
+            PurchaseResult successResult = new PurchaseResult(
+                    true, "购买成功", shopItem.getItemKey(), amount, totalCost, totalPoints);
 
-                // 执行命令（如有）
-                if (commandsToExecute != null) {
-                    executeCommands(player, commandsToExecute);
-                }
+            // 10. 安全投递物品（玩家在线→区域线程入包；离线/切服/满包→写入待领取邮箱，绝不吞货）
+            if (shopItem.isGiveItem() && shopItem.getDisplayItem() != null) {
+                ItemStack itemToGive = shopItem.getDisplayItem().clone();
+                itemToGive.setAmount(amount);
+                PlayerDeliveryUtil.deliverItemOrStore(
+                        plugin, task.playerUuid, itemToGive, shopItem.getItemKey(), null,
+                        PlayerDeliveryUtil.REASON_SHOP_BUY, null,
+                        () -> task.callback.accept(successResult)
+                );
+            } else {
+                sendCallback(task, successResult);
+            }
 
-                // 记录交易
-                logTransaction(task.playerUuid, task.playerName, shopItem.getId(),
-                    shopItem.getItemKey(), finalAmount, finalCost, finalPoints);
-
-                // 成功回调
-                task.callback.accept(new PurchaseResult(true, "购买成功",
-                    shopItem.getItemKey(), finalAmount, finalCost, finalPoints));
-
-            }, null, 1L);
-
-        } catch (SQLException e) {
+        } catch (Exception e) {
             plugin.getLogger().severe("购买数据库异常: " + e.getMessage());
             if (conn != null) {
                 try {
@@ -296,9 +261,15 @@ public class PurchaseManager {
                     plugin.getLogger().warning("回滚失败: " + ex.getMessage());
                 }
             }
-            sendCallback(player, task.callback, new PurchaseResult(false, "数据库错误: " + e.getMessage(), null, 0, 0, 0));
+            if (moneyDeducted || pointsDeducted) {
+                compensateCharges(task, moneyDeducted ? totalCost : 0, pointsDeducted ? totalPoints : 0, e);
+            }
+            sendCallback(task, new PurchaseResult(false, "数据库错误，请稍后再试", null, 0, 0, 0));
         } finally {
             if (conn != null) {
+                try {
+                    conn.setAutoCommit(true);
+                } catch (SQLException ignored) {}
                 try {
                     conn.close();
                 } catch (SQLException e) {
@@ -308,310 +279,219 @@ public class PurchaseManager {
         }
     }
 
-    /**
-     * 在玩家区域线程上发送回调，避免在executor线程直接操作玩家相关API
-     */
-    private void sendCallback(Player player, Consumer<PurchaseResult> callback, PurchaseResult result) {
-        if (player != null && player.isOnline()) {
-            player.getScheduler().execute(plugin, () -> callback.accept(result), null, 1L);
-        } else {
-            // 玩家离线时直接回调（不涉及inventory操作）
-            callback.accept(result);
+    private void compensateCharges(PurchaseTask task, double costToRefund, int pointsToRefund, Exception cause) {
+        boolean moneyRefunded = true;
+        boolean pointsRefunded = true;
+        if (costToRefund > 0) {
+            try {
+                moneyRefunded = refundMoney(xconomyAPI, task.playerUuid, task.playerName, costToRefund);
+            } catch (Exception ex) {
+                moneyRefunded = false;
+                plugin.getLogger().severe("[商店购买] 退还金币异常: " + ex.getMessage());
+            }
         }
+        if (pointsToRefund > 0) {
+            try {
+                pointsRefunded = refundPoints(playerPointsAPI, task.playerUuid, pointsToRefund);
+            } catch (Exception ex) {
+                pointsRefunded = false;
+                plugin.getLogger().severe("[商店购买] 退还点券异常: " + ex.getMessage());
+            }
+        }
+        plugin.getLogger().severe("[商店购买] 提交失败补偿! player=" + task.playerName
+                + " item=" + task.shopItem.getId()
+                + " cost=" + costToRefund + "(refunded=" + moneyRefunded + ")"
+                + " points=" + pointsToRefund + "(refunded=" + pointsRefunded + ")"
+                + " err=" + cause.getMessage());
     }
 
-    /**
-     * 原子性扣减库存
-     * @return 实际扣减的数量（0表示库存不足）
-     */
-    private int atomicReduceStock(Connection conn, String itemId, int amount) throws SQLException {
-        // 查询当前库存
-        String selectSql = plugin.getDatabaseManager().isMySQL()
-            ? "SELECT stock FROM shop_items WHERE id = ? AND enabled = TRUE FOR UPDATE"
-            : "SELECT stock FROM shop_items WHERE id = ? AND enabled = TRUE";
+    private void sendCallback(PurchaseTask task, PurchaseResult result) {
+        FoliaSchedulerUtil.runOnPlayer(plugin, task.playerUuid, p -> task.callback.accept(result), null);
+    }
 
+    // ==================== 事务内原子 SQL 原语（包级可见，供 H2/MySQL 单测直接验证） ====================
+
+    record StockDeduction(boolean success, Integer observedStock, String failReason) {}
+
+    /**
+     * 原子检查并扣减 DB 库存（兼容 MySQL & H2）。
+     */
+    static StockDeduction atomicReduceStock(Connection conn, String itemId, int amount) throws SQLException {
+        String selectSql = "SELECT stock FROM shop_items WHERE id = ? AND enabled = TRUE FOR UPDATE";
         try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
             ps.setString(1, itemId);
-            ResultSet rs = ps.executeQuery();
-            if (!rs.next()) {
-                return 0;
-            }
-            int currentStock = rs.getInt("stock");
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return new StockDeduction(false, null, "商品已下架或不存在");
+                }
+                int currentStock = rs.getInt("stock");
+                if (currentStock < 0) {
+                    return new StockDeduction(true, -1, null);
+                }
+                if (currentStock < amount) {
+                    return new StockDeduction(false, currentStock, "库存不足（剩余 " + currentStock + " 个）");
+                }
 
-            // 无限库存
-            if (currentStock < 0) {
-                return amount;
-            }
-
-            // 库存不足
-            if (currentStock < amount) {
-                return 0;
-            }
-
-            // 扣减库存
-            String updateSql = "UPDATE shop_items SET stock = stock - ? WHERE id = ? AND stock >= ?";
-            try (PreparedStatement updatePs = conn.prepareStatement(updateSql)) {
-                updatePs.setInt(1, amount);
-                updatePs.setString(2, itemId);
-                updatePs.setInt(3, amount);
-                int affected = updatePs.executeUpdate();
-                return affected > 0 ? amount : 0;
+                String updateSql = "UPDATE shop_items SET stock = stock - ? WHERE id = ? AND stock >= ?";
+                try (PreparedStatement updatePs = conn.prepareStatement(updateSql)) {
+                    updatePs.setInt(1, amount);
+                    updatePs.setString(2, itemId);
+                    updatePs.setInt(3, amount);
+                    int affected = updatePs.executeUpdate();
+                    if (affected > 0) {
+                        return new StockDeduction(true, currentStock - amount, null);
+                    }
+                    return new StockDeduction(false, 0, "库存不足");
+                }
             }
         }
     }
 
     /**
-     * 获取玩家每日剩余购买次数
-     * @param conn 数据库连接（必须在事务中）
-     * @param playerUuid 玩家UUID
-     * @param itemId 物品ID
-     * @param limit 限制数量
-     * @return 剩余可购买次数
+     * 校验并递增每日限购计数。
+     * @return {@code -1} 表示成功预占；{@code >= 0} 表示超限时的剩余可买数量
      */
-    private int getDailyLimitRemaining(Connection conn, UUID playerUuid, String itemId, int limit) throws SQLException {
-        String today = getTodayString();
-        String selectSql = plugin.getDatabaseManager().isMySQL()
-            ? "SELECT buy_count, last_date FROM daily_limits WHERE player_uuid = ? AND item_id = ? FOR UPDATE"
-            : "SELECT buy_count, last_date FROM daily_limits WHERE player_uuid = ? AND item_id = ?";
-
+    static int tryIncrementDailyLimit(Connection conn, boolean isMySQL, UUID playerUuid, String itemId,
+                                      int amount, int limit, String today) throws SQLException {
+        String selectSql = "SELECT buy_count, last_date FROM daily_limits WHERE player_uuid = ? AND item_id = ? FOR UPDATE";
+        int currentCount = 0;
         try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
             ps.setString(1, playerUuid.toString());
             ps.setString(2, itemId);
-            ResultSet rs = ps.executeQuery();
-            if (rs.next()) {
-                int boughtCount = rs.getInt("buy_count");
-                String lastDate = rs.getString("last_date");
-                if (!today.equals(lastDate)) {
-                    // 跨天了，返回完整限额
-                    return limit;
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next() && today.equals(rs.getString("last_date"))) {
+                    currentCount = rs.getInt("buy_count");
                 }
-                return Math.max(0, limit - boughtCount);
-            } else {
-                // 没有记录表示今日还未购买
-                return limit;
-            }
-        }
-    }
-
-    /**
-     * 增加玩家每日购买计数
-     * @param conn 数据库连接（必须在事务中）
-     * @param playerUuid 玩家UUID
-     * @param itemId 物品ID
-     * @param amount 购买数量
-     */
-    private void incrementDailyLimit(Connection conn, UUID playerUuid, String itemId, int amount) throws SQLException {
-        String today = getTodayString();
-        boolean isMySQL = plugin.getDatabaseManager().isMySQL();
-
-        // 先查询当前记录
-        String selectSql = isMySQL
-            ? "SELECT buy_count, last_date FROM daily_limits WHERE player_uuid = ? AND item_id = ? FOR UPDATE"
-            : "SELECT buy_count, last_date FROM daily_limits WHERE player_uuid = ? AND item_id = ?";
-
-        int newCount;
-        boolean recordExists = false;
-        String lastDate = null;
-
-        try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
-            ps.setString(1, playerUuid.toString());
-            ps.setString(2, itemId);
-            ResultSet rs = ps.executeQuery();
-            if (rs.next()) {
-                recordExists = true;
-                int currentCount = rs.getInt("buy_count");
-                lastDate = rs.getString("last_date");
-                if (today.equals(lastDate)) {
-                    newCount = currentCount + amount;
-                } else {
-                    newCount = amount; // 跨天重置
-                }
-            } else {
-                newCount = amount; // 新记录
             }
         }
 
-        // 插入或更新
-        String upsertSql;
+        int remaining = Math.max(0, limit - currentCount);
+        if (remaining < amount) {
+            return remaining;
+        }
+
         if (isMySQL) {
-            upsertSql = "INSERT INTO daily_limits (player_uuid, item_id, buy_count, last_date) VALUES (?, ?, ?, ?) " +
-                       "ON DUPLICATE KEY UPDATE buy_count = ?, last_date = ?";
-        } else {
-            upsertSql = "MERGE INTO daily_limits KEY(player_uuid, item_id) VALUES (?, ?, ?, ?)";
-        }
-
-        try (PreparedStatement ps = conn.prepareStatement(upsertSql)) {
-            ps.setString(1, playerUuid.toString());
-            ps.setString(2, itemId);
-            if (isMySQL) {
-                ps.setInt(3, newCount);
+            // 增量 UPSERT：即使两笔首次插入竞态也不会互相覆盖计数
+            String upsertSql = "INSERT INTO daily_limits (player_uuid, item_id, buy_count, last_date) VALUES (?, ?, ?, ?) " +
+                    "ON DUPLICATE KEY UPDATE buy_count = IF(last_date = VALUES(last_date), buy_count + VALUES(buy_count), VALUES(buy_count)), " +
+                    "last_date = VALUES(last_date)";
+            try (PreparedStatement ps = conn.prepareStatement(upsertSql)) {
+                ps.setString(1, playerUuid.toString());
+                ps.setString(2, itemId);
+                ps.setInt(3, amount);
                 ps.setString(4, today);
-                ps.setInt(5, newCount);
-                ps.setString(6, today);
-            } else {
-                ps.setInt(3, newCount);
-                ps.setString(4, today);
+                ps.executeUpdate();
             }
-            ps.executeUpdate();
+        } else {
+            String mergeSql = "MERGE INTO daily_limits (player_uuid, item_id, buy_count, last_date) KEY(player_uuid, item_id) VALUES (?, ?, ?, ?)";
+            try (PreparedStatement ps = conn.prepareStatement(mergeSql)) {
+                ps.setString(1, playerUuid.toString());
+                ps.setString(2, itemId);
+                ps.setInt(3, currentCount + amount);
+                ps.setString(4, today);
+                ps.executeUpdate();
+            }
         }
-    }
-
-    private String getTodayString() {
-        return java.time.LocalDate.now().toString();
+        return -1;
     }
 
     /**
-     * 获取玩家剩余购买次数
-     * @param conn 数据库连接（必须在事务中）
-     * @param playerUuid 玩家UUID
-     * @param itemId 物品ID
-     * @param limit 限制数量
-     * @return 剩余可购买次数
+     * 校验并递增终身限购计数（兼容 MySQL & H2）。
+     * @return {@code -1} 表示成功预占；{@code >= 0} 表示超限时的剩余可买数量
      */
-    private int getPlayerLimitRemaining(Connection conn, UUID playerUuid, String itemId, int limit) throws SQLException {
-        String selectSql = plugin.getDatabaseManager().isMySQL()
-            ? "SELECT buy_count FROM player_item_limits WHERE player_uuid = ? AND item_id = ? FOR UPDATE"
-            : "SELECT buy_count FROM player_item_limits WHERE player_uuid = ? AND item_id = ?";
-
+    static int tryIncrementPlayerLimit(Connection conn, boolean isMySQL, UUID playerUuid, String itemId,
+                                       int amount, int limit) throws SQLException {
+        String selectSql = "SELECT buy_count FROM player_item_limits WHERE player_uuid = ? AND item_id = ? FOR UPDATE";
+        int currentCount = 0;
         try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
             ps.setString(1, playerUuid.toString());
             ps.setString(2, itemId);
-            ResultSet rs = ps.executeQuery();
-            if (rs.next()) {
-                int boughtCount = rs.getInt("buy_count");
-                return Math.max(0, limit - boughtCount);
-            } else {
-                // 没有记录表示还未购买
-                return limit;
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    currentCount = rs.getInt("buy_count");
+                }
             }
         }
-    }
 
-    /**
-     * 增加玩家购买计数
-     * @param conn 数据库连接（必须在事务中）
-     * @param playerUuid 玩家UUID
-     * @param itemId 物品ID
-     * @param amount 购买数量
-     */
-    private void incrementPlayerLimit(Connection conn, UUID playerUuid, String itemId, int amount) throws SQLException {
-        String upsertSql;
-        if (plugin.getDatabaseManager().isMySQL()) {
-            upsertSql = "INSERT INTO player_item_limits (player_uuid, item_id, buy_count) VALUES (?, ?, ?) " +
-                       "ON DUPLICATE KEY UPDATE buy_count = buy_count + ?";
-        } else {
-            // SQLite 使用 INSERT OR REPLACE
-            upsertSql = "INSERT INTO player_item_limits (player_uuid, item_id, buy_count) VALUES (?, ?, ?) " +
-                       "ON CONFLICT(player_uuid, item_id) DO UPDATE SET buy_count = buy_count + excluded.buy_count";
+        int remaining = Math.max(0, limit - currentCount);
+        if (remaining < amount) {
+            return remaining;
         }
 
-        try (PreparedStatement ps = conn.prepareStatement(upsertSql)) {
-            ps.setString(1, playerUuid.toString());
-            ps.setString(2, itemId);
-            ps.setInt(3, amount);
-            if (plugin.getDatabaseManager().isMySQL()) {
+        if (isMySQL) {
+            String upsertSql = "INSERT INTO player_item_limits (player_uuid, item_id, buy_count) VALUES (?, ?, ?) " +
+                    "ON DUPLICATE KEY UPDATE buy_count = buy_count + ?";
+            try (PreparedStatement ps = conn.prepareStatement(upsertSql)) {
+                ps.setString(1, playerUuid.toString());
+                ps.setString(2, itemId);
+                ps.setInt(3, amount);
                 ps.setInt(4, amount);
+                ps.executeUpdate();
             }
-            ps.executeUpdate();
+        } else {
+            String mergeSql = "MERGE INTO player_item_limits (player_uuid, item_id, buy_count) KEY(player_uuid, item_id) VALUES (?, ?, ?)";
+            try (PreparedStatement ps = conn.prepareStatement(mergeSql)) {
+                ps.setString(1, playerUuid.toString());
+                ps.setString(2, itemId);
+                ps.setInt(3, currentCount + amount);
+                ps.executeUpdate();
+            }
         }
+        return -1;
     }
 
-    /**
-     * 获取玩家金币余额
-     */
-    private double getPlayerBalance(Player player) {
+    // ==================== 外部经济原语（包级可见，供单测验证） ====================
+
+    static boolean chargeMoney(XConomyAPI api, UUID uuid, String name, double amount) {
+        return api != null && Double.isFinite(amount) && amount > 0
+                && api.changePlayerBalance(uuid, name, BigDecimal.valueOf(amount), false) == 0;
+    }
+
+    static boolean refundMoney(XConomyAPI api, UUID uuid, String name, double amount) {
+        return api != null && Double.isFinite(amount) && amount > 0
+                && api.changePlayerBalance(uuid, name, BigDecimal.valueOf(amount), true) == 0;
+    }
+
+    static boolean chargePoints(PlayerPointsAPI api, UUID uuid, int points) {
+        return api != null && points > 0 && api.take(uuid, points);
+    }
+
+    static boolean refundPoints(PlayerPointsAPI api, UUID uuid, int points) {
+        return api != null && points > 0 && api.give(uuid, points);
+    }
+
+    private double getPlayerBalance(UUID uuid) {
         try {
-            return xconomyAPI.getPlayerData(player.getUniqueId()).getBalance().doubleValue();
+            var data = xconomyAPI.getPlayerData(uuid);
+            return data != null && data.getBalance() != null ? data.getBalance().doubleValue() : 0;
         } catch (Exception e) {
             plugin.getLogger().warning("获取金币余额失败: " + e.getMessage());
             return 0;
         }
     }
 
-    /**
-     * 扣除玩家金币
-     */
-    private boolean deductMoney(Player player, double amount) {
-        try {
-            int result = xconomyAPI.changePlayerBalance(
-                player.getUniqueId(),
-                player.getName(),
-                java.math.BigDecimal.valueOf(amount),
-                false
-            );
-            return result == 0;
-        } catch (Exception e) {
-            plugin.getLogger().warning("扣除金币失败: " + e.getMessage());
-            return false;
-        }
-    }
-
-    /**
-     * 退还玩家金币
-     */
-    private boolean returnMoney(Player player, double amount) {
-        try {
-            int result = xconomyAPI.changePlayerBalance(
-                player.getUniqueId(),
-                player.getName(),
-                java.math.BigDecimal.valueOf(amount),
-                true
-            );
-            return result == 0;
-        } catch (Exception e) {
-            plugin.getLogger().warning("退还金币失败: " + e.getMessage());
-            return false;
-        }
-    }
-
-    /**
-     * 给予玩家物品（背包满了掉落脚下）
-     */
-    private void giveItemsToPlayer(Player player, ItemStack item) {
-        HashMap<Integer, ItemStack> leftover = player.getInventory().addItem(item);
-        if (!leftover.isEmpty()) {
-            // 背包满了，掉落脚下
-            for (ItemStack drop : leftover.values()) {
-                player.getWorld().dropItemNaturally(player.getLocation(), drop);
-            }
-            player.sendMessage("§e背包已满，部分物品已掉落在脚下！");
-        }
-    }
-
-    /**
-     * 检查购买条件
-     * 支持: !permission:xxx (没有权限) 或 permission:xxx (有权限)
-     * @return null 表示通过，否则返回失败原因
-     */
-    private String checkConditions(Player player, java.util.List<String> conditions) {
+    private String checkConditions(Player player, List<String> conditions) {
         for (String condition : conditions) {
             String trimmed = condition.trim();
-            // 检查是否没有权限: !permission:xxx
             if (trimmed.startsWith("!permission:")) {
                 String perm = trimmed.substring(12);
                 if (player.hasPermission(perm)) {
                     return "已拥有权限: " + perm;
                 }
-            }
-            // 检查是否有权限: permission:xxx
-            else if (trimmed.startsWith("permission:")) {
+            } else if (trimmed.startsWith("permission:")) {
                 String perm = trimmed.substring(11);
                 if (!player.hasPermission(perm)) {
                     return "缺少权限: " + perm;
                 }
             }
         }
-        return null; // 全部通过
+        return null;
     }
 
-    /**
-     * 执行命令列表（默认在控制台执行，{player} 替换为玩家名）
-     * 注意：此方法在 GlobalRegionScheduler 中执行，因为 Bukkit.dispatchCommand 必须在主线程调用
-     */
-    private void executeCommands(Player player, java.util.List<String> commands) {
-        plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
+    private void executeCommands(String playerName, List<String> commands) {
+        FoliaSchedulerUtil.runOnGlobal(plugin, () -> {
             for (String cmd : commands) {
-                String parsed = cmd.replace("{player}", player.getName());
+                String parsed = cmd.replace("{player}", playerName);
                 try {
                     Bukkit.dispatchCommand(Bukkit.getConsoleSender(), parsed);
                 } catch (Exception e) {
@@ -621,11 +501,9 @@ public class PurchaseManager {
         });
     }
 
-    /**
-     * 记录交易日志
-     */
     private void logTransaction(UUID playerUuid, String playerName, String itemId,
                                 String itemKey, int amount, double cost, int points) {
+        if (!plugin.getShopConfig().isLogTransactions()) return;
         String type = points > 0 ? "BUY_POINTS" : "BUY";
         plugin.getDatabaseQueue().submit("logTransaction", conn -> {
             String sql = "INSERT INTO transactions (player_uuid, player_name, item_id, item_key, amount, price, type, timestamp) " +
@@ -646,21 +524,10 @@ public class PurchaseManager {
     }
 
     public void shutdown() {
-        running = false;
-        executor.shutdown();
-        try {
-            if (!executor.awaitTermination(10, TimeUnit.SECONDS)) {
-                executor.shutdownNow();
-            }
-        } catch (InterruptedException e) {
-            executor.shutdownNow();
-        }
+        // 执行器已统一由 FoliaShopPlugin 的 PlayerActionExecutor 托管
     }
 
-    /**
-     * 购买任务
-     */
-    private static class PurchaseTask {
+    private static final class PurchaseTask {
         final UUID playerUuid;
         final String playerName;
         final ShopItem shopItem;
@@ -677,9 +544,6 @@ public class PurchaseManager {
         }
     }
 
-    /**
-     * 购买结果
-     */
     public static class PurchaseResult {
         public final boolean success;
         public final String message;

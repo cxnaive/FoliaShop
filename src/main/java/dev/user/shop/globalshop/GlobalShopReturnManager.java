@@ -1,18 +1,33 @@
 package dev.user.shop.globalshop;
 
 import dev.user.shop.FoliaShopPlugin;
-import dev.user.shop.database.DatabaseQueue;
+import dev.user.shop.util.FoliaSchedulerUtil;
+import dev.user.shop.util.ItemDataUtil;
+import dev.user.shop.util.PlayerDeliveryUtil;
+import org.bukkit.Bukkit;
+import org.bukkit.entity.Player;
+import org.bukkit.inventory.ItemStack;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.function.Consumer;
 
 /**
- * 全球商店待领取物品/收益管理器
+ * 全球商店 / 通用待领取物品与收益管理器。
+ * <p>
+ * 第一性原理保障：
+ * - 只读查询走 {@code DatabaseQueue.submitRead} 并发读池；
+ * - 领取物品与领取全部收益均走 {@link dev.user.shop.util.PlayerActionExecutor} 按 UUID 串行；
+ * - 数据库端全部采用单事务 {@code SELECT ... FOR UPDATE} + 条件 {@code UPDATE ... WHERE claimed = FALSE}
+ *   + 受影响行数校验，彻底杜绝并发/切服双领；
+ * - 收益发放先短事务置 {@code claimed = TRUE} 释放行锁再调 XConomy，存款失败精确按原行 ID 回滚；
+ * - 物品发放在玩家实体区域线程（{@link Player#getScheduler()}）执行，{@code retired}/离线/满包安全回滚或留存。
  */
 public class GlobalShopReturnManager {
 
@@ -23,17 +38,18 @@ public class GlobalShopReturnManager {
     }
 
     /**
-     * 获取玩家所有未领取的条目
+     * 获取玩家所有未领取的条目（走并发只读池，回调运行在读线程，调用方自行切至玩家区域线程）。
      */
     public void getUnclaimedReturns(UUID ownerUuid, Consumer<List<GlobalShopReturnEntry>> callback) {
-        plugin.getDatabaseQueue().submit("查询待领取条目", conn -> {
+        plugin.getDatabaseQueue().submitRead("查询待领取条目", conn -> {
             List<GlobalShopReturnEntry> entries = new ArrayList<>();
             String sql = "SELECT * FROM global_shop_returns WHERE owner_uuid = ? AND claimed = FALSE ORDER BY created_at DESC";
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
                 ps.setString(1, ownerUuid.toString());
-                ResultSet rs = ps.executeQuery();
-                while (rs.next()) {
-                    entries.add(GlobalShopReturnEntry.fromResultSet(rs));
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        entries.add(GlobalShopReturnEntry.fromResultSet(rs));
+                    }
                 }
             }
             return entries;
@@ -44,231 +60,312 @@ public class GlobalShopReturnManager {
     }
 
     /**
-     * 领取单个物品条目（同时领取该条目关联的收益）
-     * 防刷物: 先标记 claimed，再给物品，背包满则回滚
-     * @return 通过 ClaimItemResult 返回是否成功和收益金额
+     * 领取单个条目（物品或收益）。
      */
     public void claimItem(PlayerContext ctx, long returnId, Consumer<ClaimOutcome> callback) {
-        plugin.getDatabaseQueue().submit("领取物品", conn -> {
-            // 先标记 claimed，防止重复领取
-            String updateSql = "UPDATE global_shop_returns SET claimed = TRUE WHERE id = ? AND claimed = FALSE AND owner_uuid = ?";
-            try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
-                ps.setLong(1, returnId);
-                ps.setString(2, ctx.uuid().toString());
-                if (ps.executeUpdate() == 0) {
-                    return null; // 已被领取或不存在
-                }
-            }
-
-            // 读取物品数据和收益
-            String selectSql = "SELECT item_data, amount, earnings FROM global_shop_returns WHERE id = ?";
-            byte[] itemData = null;
-            int amount = 0;
-            double earnings = 0;
-            try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
-                ps.setLong(1, returnId);
-                ResultSet rs = ps.executeQuery();
-                if (rs.next()) {
-                    itemData = rs.getBytes("item_data");
-                    amount = rs.getInt("amount");
-                    earnings = rs.getDouble("earnings");
-                }
-            }
-
-            if (itemData == null && earnings <= 0) {
-                return null; // 无物品也无收益
-            }
-
-            return new ClaimItemData(itemData, amount, earnings);
-        }, result -> {
-            if (result == null) {
-                callback.accept(new ClaimOutcome(false, 0));
+        UUID ownerUuid = ctx.uuid();
+        boolean accepted = plugin.getPlayerActionExecutor().submit(ownerUuid, "gs:claim:" + returnId, () -> {
+            ClaimItemData data = claimSingleItemFromDb(ownerUuid, returnId);
+            if (data == null) {
+                FoliaSchedulerUtil.runOnPlayer(plugin, ownerUuid, p -> callback.accept(new ClaimOutcome(false, 0)), null);
                 return;
             }
 
-            if (result instanceof ClaimItemData data) {
-                // 在主线程给物品和收益
-                plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
-                    org.bukkit.entity.Player player = plugin.getServer().getPlayer(ctx.uuid());
-                    if (player == null || !player.isOnline()) {
-                        rollbackClaim(returnId);
+            // 情况 A：纯收益条目 — 短事务已释放行锁，直接在 PlayerActionExecutor 线程调用 XConomy 存款（支持离线按 UUID 到账）
+            if (data.itemData == null && data.earnings > 0) {
+                Player online = Bukkit.getPlayer(ownerUuid);
+                String playerName = (online != null) ? online.getName() : (ctx.playerName() != null ? ctx.playerName() : "");
+                boolean deposited = plugin.getEconomyManager().deposit(ownerUuid, playerName, data.earnings);
+                if (deposited) {
+                    FoliaSchedulerUtil.runOnPlayer(plugin, ownerUuid,
+                            p -> callback.accept(new ClaimOutcome(true, data.earnings)), null);
+                } else {
+                    rollbackClaimsByIdsSync(List.of(returnId));
+                    FoliaSchedulerUtil.runOnPlayer(plugin, ownerUuid, p -> {
+                        p.sendMessage("§c收益到账失败，请稍后重试");
                         callback.accept(new ClaimOutcome(false, 0));
-                        return;
-                    }
-
-                    if (data.itemData != null) {
-                        org.bukkit.inventory.ItemStack item = dev.user.shop.util.ItemDataUtil.deserializeItem(data.itemData);
-                        if (item == null) {
-                            // 反序列化失败：回滚 claimed，保留条目供玩家重试/管理员排查（不吞物品）
-                            rollbackClaim(returnId);
-                            player.sendMessage("§c物品数据异常，领取已回滚，请联系管理员");
-                            callback.accept(new ClaimOutcome(false, 0));
-                            return;
-                        }
-                        item.setAmount(data.amount);
-                        if (!hasSpace(player, item)) {
-                            rollbackClaim(returnId);
-                            player.sendMessage("§c背包空间不足，请清理背包后再领取");
-                            callback.accept(new ClaimOutcome(false, 0));
-                            return;
-                        }
-                        java.util.Map<Integer, org.bukkit.inventory.ItemStack> leftover = player.getInventory().addItem(item);
-                        if (!leftover.isEmpty()) {
-                            int leftoverCount = leftover.values().stream().mapToInt(org.bukkit.inventory.ItemStack::getAmount).sum();
-                            if (leftoverCount > 0) {
-                                // 背包空间计算与实际不符时，剩余物品重新存入待领取（防丢）
-                                plugin.getGlobalShopManager().createReturnEntryForOffline(
-                                        player.getUniqueId(), data.itemData, null, null, leftoverCount);
-                                player.sendMessage("§e背包空间不足，" + leftoverCount + " 个物品已存入待领取列表");
-                            }
-                        }
-                    }
-
-                    // 给予收益（检查 success，失败回滚 claimed 保留条目供重试，不静默吞钱）
-                    if (data.earnings > 0) {
-                        final double earnings = data.earnings;
-                        plugin.getEconomyManager().depositAsync(player, earnings, success -> {
-                            if (success) {
-                                callback.accept(new ClaimOutcome(true, earnings));
-                            } else if (data.itemData == null) {
-                                // 纯收益条目（无物品发出）：安全回滚 claimed，收益保留可重试
-                                rollbackClaim(returnId);
-                                player.sendMessage("§c收益到账失败，请稍后重试");
-                                callback.accept(new ClaimOutcome(false, 0));
-                            } else {
-                                // 异常脏数据（物品已发出却带收益）：不能 rollback（否则物品可再领=复制），仅告警
-                                plugin.getLogger().warning("[全球商店] 领取条目 " + returnId + " 物品已发但收益存款失败，收益未发放: " + earnings);
-                                callback.accept(new ClaimOutcome(true, 0));
-                            }
-                        });
-                        return;
-                    }
-
-                    callback.accept(new ClaimOutcome(true, 0));
-                });
-            } else {
-                callback.accept(new ClaimOutcome(false, 0));
+                    }, null);
+                }
+                return;
             }
-        }, e -> {
-            plugin.getLogger().severe("领取物品失败: " + e.getMessage());
-            callback.accept(new ClaimOutcome(false, 0));
+
+            // 情况 B：包含物品的条目 — 必须在玩家实体区域线程操作背包，retired/离线时自动回滚 claimed
+            Runnable retiredRollback = () -> rollbackClaimAsync(returnId);
+            FoliaSchedulerUtil.runOnPlayer(plugin, ownerUuid, player -> {
+                ItemStack item = ItemDataUtil.deserializeItem(data.itemData);
+                if (item == null) {
+                    rollbackClaimAsync(returnId);
+                    player.sendMessage("§c物品数据异常，领取已回滚，请联系管理员");
+                    callback.accept(new ClaimOutcome(false, 0));
+                    return;
+                }
+                item.setAmount(data.amount);
+                if (!hasSpace(player, item)) {
+                    rollbackClaimAsync(returnId);
+                    player.sendMessage("§c背包空间不足，请清理背包后再领取");
+                    callback.accept(new ClaimOutcome(false, 0));
+                    return;
+                }
+
+                Map<Integer, ItemStack> leftover = player.getInventory().addItem(item);
+                if (!leftover.isEmpty()) {
+                    int leftoverCount = leftover.values().stream().mapToInt(ItemStack::getAmount).sum();
+                    if (leftoverCount > 0) {
+                        PlayerDeliveryUtil.storeInMailbox(
+                                plugin, player.getUniqueId(), data.itemData,
+                                data.itemKey, data.itemDisplayName, leftoverCount,
+                                PlayerDeliveryUtil.REASON_RETURN, null
+                        );
+                        player.sendMessage("§e背包空间不足，" + leftoverCount + " 个物品已重新存入待领取列表");
+                    }
+                }
+
+                // 兼容极少数同时带物品和收益的历史脏数据
+                if (data.earnings > 0) {
+                    double earnings = data.earnings;
+                    String pName = player.getName();
+                    plugin.getPlayerActionExecutor().submit(ownerUuid, "gs:claimMixedEarnings:" + returnId, () -> {
+                        boolean deposited = plugin.getEconomyManager().deposit(ownerUuid, pName, earnings);
+                        if (!deposited) {
+                            plugin.getLogger().warning("[全球商店] 领取条目 " + returnId + " 物品已发但收益存款失败: " + earnings);
+                        }
+                        FoliaSchedulerUtil.runOnPlayer(plugin, ownerUuid,
+                                p -> callback.accept(new ClaimOutcome(true, deposited ? earnings : 0)), null);
+                    });
+                    return;
+                }
+
+                callback.accept(new ClaimOutcome(true, 0));
+            }, retiredRollback);
         });
+
+        if (!accepted) {
+            callback.accept(new ClaimOutcome(false, 0));
+        }
     }
 
     /**
-     * 领取全部收益
-     * @return 领取到的总收益金额
+     * 领取全部待领取收益（向后兼容重载）。
      */
     public void claimAllEarnings(UUID ownerUuid, Consumer<Double> callback) {
-        plugin.getDatabaseQueue().submit("领取全部收益", conn -> {
-            // 查询所有未领取收益
-            String selectSql = "SELECT id, earnings FROM global_shop_returns WHERE owner_uuid = ? AND claimed = FALSE AND earnings > 0 AND item_data IS NULL";
-            List<Long> ids = new ArrayList<>();
-            double totalEarnings = 0;
-            try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
-                ps.setString(1, ownerUuid.toString());
-                ResultSet rs = ps.executeQuery();
-                while (rs.next()) {
-                    ids.add(rs.getLong("id"));
-                    totalEarnings += rs.getDouble("earnings");
-                }
-            }
-
-            if (ids.isEmpty() || totalEarnings <= 0) {
-                return new EarningsClaimResult(null, 0);
-            }
-
-            // 标记为已领取
-            StringBuilder placeholders = new StringBuilder();
-            for (int i = 0; i < ids.size(); i++) {
-                if (i > 0) placeholders.append(",");
-                placeholders.append("?");
-            }
-            String updateSql = "UPDATE global_shop_returns SET claimed = TRUE WHERE id IN (" + placeholders + ") AND owner_uuid = ?";
-            try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
-                for (int i = 0; i < ids.size(); i++) {
-                    ps.setLong(i + 1, ids.get(i));
-                }
-                ps.setString(ids.size() + 1, ownerUuid.toString());
-                ps.executeUpdate();
-            }
-
-            return new EarningsClaimResult(ids, totalEarnings);
-        }, result -> {
-            if (result == null || result.total() <= 0) {
-                callback.accept(0.0);
-                return;
-            }
-
-            // 存入玩家账户
-            org.bukkit.entity.Player player = plugin.getServer().getPlayer(ownerUuid);
-            if (player != null && player.isOnline()) {
-                plugin.getEconomyManager().depositAsync(player, result.total(), success -> {
-                    if (!success) {
-                        // 存入失败，回滚 claimed
-                        plugin.getLogger().warning("[全球商店] 收益存入失败，回滚领取状态: " + ownerUuid);
-                        rollbackEarningsClaim(ownerUuid, result.total());
-                        callback.accept(0.0);
-                    } else {
-                        callback.accept(result.total());
-                    }
-                });
-            } else {
-                // 玩家离线，回滚 claimed 状态防止金钱丢失
-                rollbackClaimsByIds(result.ids());
-                callback.accept(0.0);
-            }
-        }, e -> {
-            plugin.getLogger().severe("领取全部收益失败: " + e.getMessage());
-            callback.accept(0.0);
-        });
+        Player p = Bukkit.getPlayer(ownerUuid);
+        claimAllEarnings(ownerUuid, p != null ? p.getName() : "", callback);
     }
 
     /**
-     * 获取未领取条目数量 (用于登录提醒)
+     * 原子领取全部待领取收益：
+     * 1. 在单事务内 {@code SELECT ... FOR UPDATE} + {@code UPDATE ... WHERE id IN (...) AND owner_uuid = ? AND claimed = FALSE}
+     *    并严格校验受影响行数等于锁定行数后 commit；
+     * 2. 释放行锁后在 PlayerActionExecutor 线程调用 XConomy 存款（支持切服/离线按 UUID 入账）；
+     * 3. 若存款失败，精确按原 ID 列表恢复 {@code claimed = FALSE}（不伪造新行）。
+     */
+    public void claimAllEarnings(UUID ownerUuid, String ownerName, Consumer<Double> callback) {
+        boolean accepted = plugin.getPlayerActionExecutor().submit(ownerUuid, "gs:claimAllEarnings", () -> {
+            EarningsClaimResult claimed = claimAllEarningsFromDb(ownerUuid);
+            if (claimed == null || claimed.ids().isEmpty() || claimed.total() <= 0) {
+                FoliaSchedulerUtil.runOnPlayer(plugin, ownerUuid, p -> callback.accept(0.0), null);
+                return;
+            }
+
+            Player online = Bukkit.getPlayer(ownerUuid);
+            String resolvedName = (online != null) ? online.getName() : (ownerName != null ? ownerName : "");
+
+            boolean deposited = plugin.getEconomyManager().deposit(ownerUuid, resolvedName, claimed.total());
+            if (!deposited) {
+                plugin.getLogger().warning("[全球商店] 批量收益存入失败，精确回滚原条目 claimed=FALSE: owner=" + ownerUuid + " ids=" + claimed.ids());
+                rollbackClaimsByIdsSync(claimed.ids());
+                FoliaSchedulerUtil.runOnPlayer(plugin, ownerUuid, p -> callback.accept(0.0), null);
+                return;
+            }
+
+            FoliaSchedulerUtil.runOnPlayer(plugin, ownerUuid, p -> callback.accept(claimed.total()), null);
+        });
+
+        if (!accepted) {
+            callback.accept(0.0);
+        }
+    }
+
+    /**
+     * 获取未领取条目数量（走并发只读池，用于登录提醒）。
      */
     public void getUnclaimedCount(UUID ownerUuid, Consumer<Integer> callback) {
-        plugin.getDatabaseQueue().submit("查询未领取数量", conn -> {
+        plugin.getDatabaseQueue().submitRead("查询未领取数量", conn -> {
             String sql = "SELECT COUNT(*) FROM global_shop_returns WHERE owner_uuid = ? AND claimed = FALSE";
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
                 ps.setString(1, ownerUuid.toString());
-                ResultSet rs = ps.executeQuery();
-                if (rs.next()) {
-                    return rs.getInt(1);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        return rs.getInt(1);
+                    }
                 }
             }
             return 0;
         }, callback, e -> callback.accept(0));
     }
 
-    private void rollbackClaim(long returnId) {
-        plugin.getDatabaseQueue().submit("回滚领取状态", conn -> {
-            String sql = "UPDATE global_shop_returns SET claimed = FALSE WHERE id = ?";
-            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+    // ==================== 事务内原子 SQL 原语（包级可见，供 H2 单测直接验证） ====================
+
+    private ClaimItemData claimSingleItemFromDb(UUID ownerUuid, long returnId) {
+        try (Connection conn = plugin.getDatabaseManager().getConnection()) {
+            return claimSingleInTx(conn, ownerUuid, returnId);
+        } catch (SQLException e) {
+            plugin.getLogger().severe("领取条目数据库异常: " + e.getMessage());
+            return null;
+        }
+    }
+
+    static ClaimItemData claimSingleInTx(Connection conn, UUID ownerUuid, long returnId) throws SQLException {
+        conn.setAutoCommit(false);
+        try {
+            String selectSql = "SELECT item_data, item_key, item_display_name, amount, earnings " +
+                    "FROM global_shop_returns WHERE id = ? AND owner_uuid = ? AND claimed = FALSE FOR UPDATE";
+            byte[] itemData;
+            String itemKey;
+            String itemDisplayName;
+            int amount;
+            double earnings;
+
+            try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
                 ps.setLong(1, returnId);
-                ps.executeUpdate();
+                ps.setString(2, ownerUuid.toString());
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) {
+                        conn.rollback();
+                        return null;
+                    }
+                    itemData = rs.getBytes("item_data");
+                    itemKey = rs.getString("item_key");
+                    itemDisplayName = rs.getString("item_display_name");
+                    amount = rs.getInt("amount");
+                    earnings = rs.getDouble("earnings");
+                }
             }
+
+            if (itemData == null && earnings <= 0) {
+                conn.rollback();
+                return null;
+            }
+
+            String updateSql = "UPDATE global_shop_returns SET claimed = TRUE WHERE id = ? AND owner_uuid = ? AND claimed = FALSE";
+            try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
+                ps.setLong(1, returnId);
+                ps.setString(2, ownerUuid.toString());
+                if (ps.executeUpdate() != 1) {
+                    conn.rollback();
+                    return null;
+                }
+            }
+
+            conn.commit();
+            return new ClaimItemData(itemData, itemKey, itemDisplayName, amount, earnings);
+        } catch (SQLException e) {
+            conn.rollback();
+            throw e;
+        } finally {
+            conn.setAutoCommit(true);
+        }
+    }
+
+    private EarningsClaimResult claimAllEarningsFromDb(UUID ownerUuid) {
+        try (Connection conn = plugin.getDatabaseManager().getConnection()) {
+            return claimAllEarningsInTx(conn, ownerUuid);
+        } catch (SQLException e) {
+            plugin.getLogger().severe("领取全部收益数据库异常: " + e.getMessage());
+            return null;
+        }
+    }
+
+    static EarningsClaimResult claimAllEarningsInTx(Connection conn, UUID ownerUuid) throws SQLException {
+        conn.setAutoCommit(false);
+        try {
+            String selectSql = "SELECT id, earnings FROM global_shop_returns " +
+                    "WHERE owner_uuid = ? AND claimed = FALSE AND earnings > 0 AND item_data IS NULL FOR UPDATE";
+            List<Long> ids = new ArrayList<>();
+            double totalEarnings = 0;
+
+            try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
+                ps.setString(1, ownerUuid.toString());
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        ids.add(rs.getLong("id"));
+                        totalEarnings += rs.getDouble("earnings");
+                    }
+                }
+            }
+
+            if (ids.isEmpty() || totalEarnings <= 0) {
+                conn.rollback();
+                return new EarningsClaimResult(List.of(), 0);
+            }
+
+            StringBuilder placeholders = new StringBuilder();
+            for (int i = 0; i < ids.size(); i++) {
+                if (i > 0) placeholders.append(",");
+                placeholders.append("?");
+            }
+            String updateSql = "UPDATE global_shop_returns SET claimed = TRUE " +
+                    "WHERE id IN (" + placeholders + ") AND owner_uuid = ? AND claimed = FALSE";
+            int updated;
+            try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
+                for (int i = 0; i < ids.size(); i++) {
+                    ps.setLong(i + 1, ids.get(i));
+                }
+                ps.setString(ids.size() + 1, ownerUuid.toString());
+                updated = ps.executeUpdate();
+            }
+
+            if (updated != ids.size()) {
+                // 严格守卫：受影响行数与预期不符说明并发冲突，整事务回滚防止多发
+                conn.rollback();
+                return new EarningsClaimResult(List.of(), 0);
+            }
+
+            conn.commit();
+            return new EarningsClaimResult(ids, totalEarnings);
+        } catch (SQLException e) {
+            conn.rollback();
+            throw e;
+        } finally {
+            conn.setAutoCommit(true);
+        }
+    }
+
+    static void rollbackClaimsByIdsInConn(Connection conn, List<Long> ids) throws SQLException {
+        if (ids == null || ids.isEmpty()) return;
+        StringBuilder placeholders = new StringBuilder();
+        for (int i = 0; i < ids.size(); i++) {
+            if (i > 0) placeholders.append(",");
+            placeholders.append("?");
+        }
+        String sql = "UPDATE global_shop_returns SET claimed = FALSE WHERE id IN (" + placeholders + ")";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            for (int i = 0; i < ids.size(); i++) {
+                ps.setLong(i + 1, ids.get(i));
+            }
+            ps.executeUpdate();
+        }
+    }
+
+    private void rollbackClaimsByIdsSync(List<Long> ids) {
+        if (ids == null || ids.isEmpty()) return;
+        try (Connection conn = plugin.getDatabaseManager().getConnection()) {
+            rollbackClaimsByIdsInConn(conn, ids);
+        } catch (SQLException e) {
+            plugin.getLogger().severe("同步回滚待领取状态失败 ids=" + ids + ": " + e.getMessage());
+        }
+    }
+
+    private void rollbackClaimAsync(long returnId) {
+        plugin.getDatabaseQueue().submit("回滚领取状态", conn -> {
+            rollbackClaimsByIdsInConn(conn, List.of(returnId));
             return null;
         }, r -> {}, e -> plugin.getLogger().warning("回滚领取状态失败: " + e.getMessage()));
     }
 
-    private void rollbackEarningsClaim(UUID ownerUuid, double amount) {
-        // 简单处理：重新创建一条收益条目
-        plugin.getDatabaseQueue().submit("回滚收益领取", conn -> {
-            String sql = "INSERT INTO global_shop_returns (owner_uuid, listing_id, earnings, reason, created_at, claimed) VALUES (?, NULL, ?, 'ROLLBACK', ?, FALSE)";
-            try (PreparedStatement ps = conn.prepareStatement(sql)) {
-                ps.setString(1, ownerUuid.toString());
-                ps.setDouble(2, amount);
-                ps.setLong(3, System.currentTimeMillis());
-                ps.executeUpdate();
-            }
-            return null;
-        }, r -> {}, e -> plugin.getLogger().warning("回滚收益领取失败: " + e.getMessage()));
-    }
-
-    private boolean hasSpace(org.bukkit.entity.Player player, org.bukkit.inventory.ItemStack item) {
+    private boolean hasSpace(Player player, ItemStack item) {
         int remaining = item.getAmount();
-        for (org.bukkit.inventory.ItemStack slot : player.getInventory().getStorageContents()) {
+        for (ItemStack slot : player.getInventory().getStorageContents()) {
             if (slot == null || slot.getType().isAir()) {
                 remaining -= item.getMaxStackSize();
             } else if (slot.isSimilar(item)) {
@@ -279,31 +376,13 @@ public class GlobalShopReturnManager {
         return false;
     }
 
-    // 辅助记录类型
-    public record PlayerContext(UUID uuid) {}
-    public record ClaimOutcome(boolean success, double earnings) {}
-    private record ClaimItemData(byte[] itemData, int amount, double earnings) {}
-    private record EarningsClaimResult(List<Long> ids, double total) {}
-
-    /**
-     * 按 ID 列表回滚 claimed 状态
-     */
-    private void rollbackClaimsByIds(List<Long> ids) {
-        if (ids == null || ids.isEmpty()) return;
-        plugin.getDatabaseQueue().submit("回滚收益领取", conn -> {
-            StringBuilder placeholders = new StringBuilder();
-            for (int i = 0; i < ids.size(); i++) {
-                if (i > 0) placeholders.append(",");
-                placeholders.append("?");
-            }
-            String sql = "UPDATE global_shop_returns SET claimed = FALSE WHERE id IN (" + placeholders + ")";
-            try (PreparedStatement ps = conn.prepareStatement(sql)) {
-                for (int i = 0; i < ids.size(); i++) {
-                    ps.setLong(i + 1, ids.get(i));
-                }
-                ps.executeUpdate();
-            }
-            return null;
-        }, r -> {}, e -> plugin.getLogger().warning("回滚收益领取状态失败: " + e.getMessage()));
+    public record PlayerContext(UUID uuid, String playerName) {
+        public PlayerContext(UUID uuid) {
+            this(uuid, "");
+        }
     }
+
+    public record ClaimOutcome(boolean success, double earnings) {}
+    record ClaimItemData(byte[] itemData, String itemKey, String itemDisplayName, int amount, double earnings) {}
+    record EarningsClaimResult(List<Long> ids, double total) {}
 }

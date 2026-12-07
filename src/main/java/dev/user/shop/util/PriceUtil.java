@@ -1,6 +1,5 @@
 package dev.user.shop.util;
 
-import java.time.LocalDate;
 import java.util.Random;
 import java.util.UUID;
 
@@ -25,7 +24,7 @@ public final class PriceUtil {
     public static double computeDailyPrice(UUID playerUuid, String itemId, double minPrice, double maxPrice) {
         if (maxPrice <= minPrice) return minPrice;
 
-        long epochDay = LocalDate.now().toEpochDay();
+        long epochDay = TimeUtil.today().toEpochDay();
         long seed = playerUuid.getLeastSignificantBits() ^ playerUuid.getMostSignificantBits()
                     ^ (long) itemId.hashCode() * 31L
                     ^ epochDay * 17L;

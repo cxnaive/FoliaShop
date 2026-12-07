@@ -53,6 +53,8 @@ dependencies {
 
     testImplementation("dev.folia:folia-api:26.2.build.7-beta")
     testImplementation("com.github.YiC200333:XConomyAPI:2.25.1")
+    testImplementation("org.black_ixx:playerpoints:3.3.3")
+    testImplementation("com.h2database:h2:2.3.232")
     testImplementation("org.junit.jupiter:junit-jupiter:5.12.2")
     testImplementation("org.mockito:mockito-core:5.18.0")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")

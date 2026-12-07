@@ -2,6 +2,7 @@ package dev.user.shop.gui;
 
 import dev.user.shop.FoliaShopPlugin;
 import dev.user.shop.globalshop.GlobalShopListing;
+import dev.user.shop.util.FoliaSchedulerUtil;
 import dev.user.shop.util.ItemUtil;
 import dev.user.shop.util.MessageUtil;
 import org.bukkit.Material;
@@ -32,10 +33,10 @@ public class GlobalShopBrowseGUI extends AbstractGUI {
     protected void initialize() {
         fillBorder();
 
-        // 异步加载上架列表
-        plugin.getGlobalShopManager().browseListings(page, ITEMS_PER_PAGE, listings -> {
-            plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
-                if (!player.isOnline() || player.getOpenInventory().getTopInventory() != inventory) return;
+        // 异步加载上架列表（读池查询后切至玩家实体区域线程渲染 GUI）
+        plugin.getGlobalShopManager().browseListings(page, ITEMS_PER_PAGE, listings ->
+            FoliaSchedulerUtil.runOnPlayer(plugin, player, () -> {
+                if (player.getOpenInventory().getTopInventory() != inventory) return;
 
                 if (listings.isEmpty() && page == 0) {
                     ItemStack emptyInfo = createDecorItem("empty", Material.BARRIER);
@@ -76,8 +77,8 @@ public class GlobalShopBrowseGUI extends AbstractGUI {
 
                 // 底部导航
                 setupNavigation(listings.size());
-            });
-        });
+            })
+        );
     }
 
     private void handlePurchase(Player player, GlobalShopListing listing) {
@@ -85,12 +86,9 @@ public class GlobalShopBrowseGUI extends AbstractGUI {
         player.closeInventory();
         player.sendMessage("§e正在购买...");
 
-        plugin.getGlobalShopManager().getPurchaseManager().submitPurchase(player, listing.getId(), result -> {
-            plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
-                if (!player.isOnline()) return;
-                player.sendMessage(result.getMessage());
-            });
-        });
+        plugin.getGlobalShopManager().getPurchaseManager().submitPurchase(player, listing.getId(), result ->
+            FoliaSchedulerUtil.runOnPlayer(plugin, player, () -> player.sendMessage(result.getMessage()))
+        );
     }
 
     private void setupNavigation(int loadedCount) {

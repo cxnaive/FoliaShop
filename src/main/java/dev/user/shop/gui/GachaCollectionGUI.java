@@ -5,6 +5,7 @@ import dev.user.shop.gacha.CollectionSet;
 import dev.user.shop.gacha.GachaMachine;
 import dev.user.shop.gacha.GachaManager;
 import dev.user.shop.gacha.GachaReward;
+import dev.user.shop.util.FoliaSchedulerUtil;
 import dev.user.shop.util.ItemUtil;
 import dev.user.shop.util.MessageUtil;
 import org.bukkit.Material;
@@ -38,12 +39,12 @@ public class GachaCollectionGUI extends AbstractGUI {
 
         // 异步加载每个收集任务的进度
         for (CollectionSet collSet : collections) {
-            plugin.getGachaManager().getCollectionProgress(player.getUniqueId(), collSet, progress -> {
-                plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
-                    if (!player.isOnline() || player.getOpenInventory().getTopInventory() != inventory) return;
+            plugin.getGachaManager().getCollectionProgress(player.getUniqueId(), collSet, progress ->
+                FoliaSchedulerUtil.runOnPlayer(plugin, player, () -> {
+                    if (player.getOpenInventory().getTopInventory() != inventory) return;
                     renderItem(collSet, progress);
-                });
-            });
+                })
+            );
         }
 
         addBackButton(49, () -> new GachaMainGUI(plugin, player).open());
@@ -114,10 +115,9 @@ public class GachaCollectionGUI extends AbstractGUI {
 
         if (complete) {
             // 检查是否已领取
-            plugin.getGachaManager().hasClaimedCollection(player.getUniqueId(), collSet.getId(), claimed -> {
-                if (!player.isOnline()) return;
-                plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
-                    if (!player.isOnline() || player.getOpenInventory().getTopInventory() != inventory) return;
+            plugin.getGachaManager().hasClaimedCollection(player.getUniqueId(), collSet.getId(), claimed ->
+                FoliaSchedulerUtil.runOnPlayer(plugin, player, () -> {
+                    if (player.getOpenInventory().getTopInventory() != inventory) return;
 
                     List<String> finalLore = new ArrayList<>(lore);
                     if (claimed && !collSet.isRepeatable()) {
@@ -131,8 +131,8 @@ public class GachaCollectionGUI extends AbstractGUI {
                         ItemUtil.setLore(iconItem, finalLore);
                         setItem(finalSlot, iconItem, p -> handleClaim(collSet));
                     }
-                });
-            });
+                })
+            );
         } else {
             lore.add("§7收集齐所有物品后可领取");
             ItemUtil.setLore(displayItem, lore);
@@ -141,10 +141,8 @@ public class GachaCollectionGUI extends AbstractGUI {
     }
 
     private void handleClaim(CollectionSet collSet) {
-        plugin.getGachaManager().claimCollection(player.getUniqueId(), collSet.getId(), success -> {
-            plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
-                if (!player.isOnline()) return;
-
+        plugin.getGachaManager().claimCollection(player.getUniqueId(), collSet.getId(), success ->
+            FoliaSchedulerUtil.runOnPlayer(plugin, player, () -> {
                 if (success) {
                     player.sendMessage(plugin.getShopConfig().getComponent("collect-claim-success",
                         MessageUtil.Placeholder.text("name", collSet.getName())));
@@ -155,8 +153,8 @@ public class GachaCollectionGUI extends AbstractGUI {
                 } else {
                     player.sendMessage(plugin.getShopConfig().getComponent("collect-claim-fail"));
                 }
-            });
-        });
+            })
+        );
     }
 
     private String getRewardDisplayName(String machineId, String rewardId) {

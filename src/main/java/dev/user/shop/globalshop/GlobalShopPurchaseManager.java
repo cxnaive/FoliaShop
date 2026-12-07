@@ -1,72 +1,55 @@
 package dev.user.shop.globalshop;
 
 import dev.user.shop.FoliaShopPlugin;
-import dev.user.shop.util.ItemDataUtil;
+import dev.user.shop.util.FoliaSchedulerUtil;
+import dev.user.shop.util.PlayerDeliveryUtil;
 import me.yic.xconomy.api.XConomyAPI;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
-import org.bukkit.inventory.ItemStack;
 
 import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.UUID;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.function.Consumer;
 
 /**
- * 全球商店原子购买处理器
- * 独立单线程执行器，确保购买操作的原子性和顺序性
+ * 全球商店原子购买处理器。
+ * <p>
+ * 统一由 {@link dev.user.shop.util.PlayerActionExecutor} 按买家 UUID 串行、跨买家并行调度：
+ * 1. 行锁校验 listing 处于 ACTIVE 且未过期；
+ * 2. 事务内先完成状态更新、卖家收益待领取记录与交易流水写入；
+ * 3. 在 commit 前扣款（扣款失败整体 rollback，零竞态窗口），commit 失败自动退款补偿；
+ * 4. 成交后物品通过 {@link PlayerDeliveryUtil} 在玩家实体区域线程投递（离线/切服/满包自动落待领取邮箱）。
  */
 public class GlobalShopPurchaseManager {
 
     private final FoliaShopPlugin plugin;
     private final XConomyAPI xconomyAPI;
-    private final BlockingQueue<PurchaseTask> taskQueue;
-    private final ExecutorService executor;
-    private volatile boolean running = true;
 
     public GlobalShopPurchaseManager(FoliaShopPlugin plugin) {
         this.plugin = plugin;
-        this.xconomyAPI = new XConomyAPI();
-        this.taskQueue = new LinkedBlockingQueue<>();
-        this.executor = Executors.newSingleThreadExecutor(r -> {
-            Thread t = new Thread(r, "FoliaShop-GlobalShop-Purchase-Queue");
-            t.setDaemon(true);
-            return t;
-        });
-        startProcessing();
-    }
-
-    private void startProcessing() {
-        executor.submit(() -> {
-            while (running || !taskQueue.isEmpty()) {
-                try {
-                    PurchaseTask task = taskQueue.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS);
-                    if (task != null) {
-                        processPurchase(task);
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    break;
-                } catch (Exception e) {
-                    plugin.getLogger().severe("全球商店购买处理异常: " + e.getMessage());
-                    e.printStackTrace();
-                }
-            }
-        });
+        this.xconomyAPI = plugin.getEconomyManager().isEnabled()
+                ? plugin.getEconomyManager().getAPI()
+                : new XConomyAPI();
     }
 
     public void submitPurchase(Player buyer, long listingId, Consumer<GlobalShopPurchaseResult> callback) {
-        if (!running) {
-            callback.accept(GlobalShopPurchaseResult.fail("商店系统已关闭"));
+        if (!plugin.getPlayerActionExecutor().isRunning()) {
+            callback.accept(GlobalShopPurchaseResult.fail("§c商店系统已关闭"));
             return;
         }
-        taskQueue.add(new PurchaseTask(buyer.getUniqueId(), buyer.getName(), listingId, callback));
+        PurchaseTask task = new PurchaseTask(buyer.getUniqueId(), buyer.getName(), listingId, callback);
+        boolean accepted = plugin.getPlayerActionExecutor().submit(
+                buyer.getUniqueId(),
+                "gs:buy:" + listingId,
+                () -> processPurchase(task)
+        );
+        if (!accepted) {
+            callback.accept(GlobalShopPurchaseResult.fail("§c商店系统已关闭"));
+        }
     }
 
     private void processPurchase(PurchaseTask task) {
@@ -74,37 +57,46 @@ public class GlobalShopPurchaseManager {
         try {
             conn = plugin.getDatabaseManager().getConnection();
             conn.setAutoCommit(false);
-            boolean isMySQL = plugin.getDatabaseManager().isMySQL();
-
-            // 1. 查询上架状态（FOR UPDATE 行锁）
-            String selectSql = isMySQL
-                    ? "SELECT id, seller_uuid, seller_name, item_data, item_key, item_display_name, amount, price, status FROM global_shop_listings WHERE id = ? AND status = 'ACTIVE' FOR UPDATE"
-                    : "SELECT id, seller_uuid, seller_name, item_data, item_key, item_display_name, amount, price, status FROM global_shop_listings WHERE id = ? AND status = 'ACTIVE'";
 
             long listingId = task.listingId;
-            String sellerUuid = null;
-            String sellerName = null;
-            byte[] itemData = null;
-            String itemKey = null;
-            String itemDisplayName = null;
-            int amount = 0;
-            double price = 0;
+            long now = System.currentTimeMillis();
+
+            // 1. 查询上架状态（MySQL & H2 均加 FOR UPDATE 行锁，同时校验未过期）
+            String selectSql = "SELECT id, seller_uuid, seller_name, item_data, item_key, item_display_name, amount, price, status, expire_at " +
+                    "FROM global_shop_listings WHERE id = ? AND status = 'ACTIVE' FOR UPDATE";
+
+            String sellerUuid;
+            String sellerName;
+            byte[] itemData;
+            String itemKey;
+            String itemDisplayName;
+            int amount;
+            double price;
+            long expireAt;
 
             try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
                 ps.setLong(1, listingId);
-                ResultSet rs = ps.executeQuery();
-                if (!rs.next()) {
-                    conn.rollback();
-                    sendResult(task, GlobalShopPurchaseResult.fail("§c物品已售出或不存在"));
-                    return;
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) {
+                        conn.rollback();
+                        sendResult(task, GlobalShopPurchaseResult.fail("§c物品已售出或不存在"));
+                        return;
+                    }
+                    sellerUuid = rs.getString("seller_uuid");
+                    sellerName = rs.getString("seller_name");
+                    itemData = rs.getBytes("item_data");
+                    itemKey = rs.getString("item_key");
+                    itemDisplayName = rs.getString("item_display_name");
+                    amount = rs.getInt("amount");
+                    price = rs.getDouble("price");
+                    expireAt = rs.getLong("expire_at");
                 }
-                sellerUuid = rs.getString("seller_uuid");
-                sellerName = rs.getString("seller_name");
-                itemData = rs.getBytes("item_data");
-                itemKey = rs.getString("item_key");
-                itemDisplayName = rs.getString("item_display_name");
-                amount = rs.getInt("amount");
-                price = rs.getDouble("price");
+            }
+
+            if (expireAt <= now) {
+                conn.rollback();
+                sendResult(task, GlobalShopPurchaseResult.fail("§c该商品已过期，无法购买"));
+                return;
             }
 
             // 2. 防止自购
@@ -115,17 +107,18 @@ public class GlobalShopPurchaseManager {
             }
 
             // 3. 条件更新：标记为 SOLD
-            String updateSql = "UPDATE global_shop_listings SET status = 'SOLD' WHERE id = ? AND status = 'ACTIVE'";
+            String updateSql = "UPDATE global_shop_listings SET status = 'SOLD' WHERE id = ? AND status = 'ACTIVE' AND expire_at > ?";
             try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
                 ps.setLong(1, listingId);
+                ps.setLong(2, now);
                 if (ps.executeUpdate() == 0) {
                     conn.rollback();
-                    sendResult(task, GlobalShopPurchaseResult.fail("§c物品已被他人购买"));
+                    sendResult(task, GlobalShopPurchaseResult.fail("§c物品已被他人购买或已过期"));
                     return;
                 }
             }
 
-            // 4. 预检买家余额（仅作友好提示，实际扣款在 commit 前）
+            // 4. 预检买家在线与余额
             Player buyer = Bukkit.getPlayer(task.buyerUuid());
             if (buyer == null || !buyer.isOnline()) {
                 conn.rollback();
@@ -133,7 +126,9 @@ public class GlobalShopPurchaseManager {
                 return;
             }
 
-            double buyerBalance = xconomyAPI.getPlayerData(buyer.getUniqueId()).getBalance().doubleValue();
+            var buyerData = xconomyAPI.getPlayerData(task.buyerUuid);
+            double buyerBalance = (buyerData != null && buyerData.getBalance() != null)
+                    ? buyerData.getBalance().doubleValue() : 0;
             if (buyerBalance < price) {
                 conn.rollback();
                 sendResult(task, GlobalShopPurchaseResult.fail("§c余额不足！需要 §e" + String.format("%.2f", price) + " " + plugin.getShopConfig().getCurrencyName()));
@@ -151,7 +146,7 @@ public class GlobalShopPurchaseManager {
                 ps.setString(1, sellerUuid);
                 ps.setLong(2, listingId);
                 ps.setDouble(3, sellerEarnings);
-                ps.setLong(4, System.currentTimeMillis());
+                ps.setLong(4, now);
                 ps.executeUpdate();
             }
 
@@ -169,27 +164,25 @@ public class GlobalShopPurchaseManager {
                 ps.setDouble(9, price);
                 ps.setDouble(10, taxAmount);
                 ps.setDouble(11, sellerEarnings);
-                ps.setLong(12, System.currentTimeMillis());
+                ps.setLong(12, now);
                 ps.executeUpdate();
             }
 
-            // 8. 扣除买家金钱（在 commit 之前：扣款失败则整事务 rollback，
-            //    listing 回到 ACTIVE、卖家收益与交易记录从未提交，不存在时间窗口，
-            //    卖家不可能领到收益 → 杜绝「扣款失败异步回滚 vs 卖家领取」的刷钱竞态）
-            boolean withdrawn = chargeBuyer(xconomyAPI, buyer.getUniqueId(), buyer.getName(), price);
+            // 8. 扣除买家金钱（在 commit 之前：扣款失败则整事务 rollback，零刷钱窗口）
+            boolean withdrawn = chargeBuyer(xconomyAPI, task.buyerUuid, task.buyerName, price);
             if (!withdrawn) {
                 conn.rollback();
                 sendResult(task, GlobalShopPurchaseResult.fail("§c扣款失败，请稍后再试"));
                 return;
             }
 
-            // 9. 提交事务（扣款已成功）。commit 极少失败；若失败则给买家退款补偿，避免丢钱。
+            // 9. 提交事务；若失败则给买家退款补偿
             try {
                 conn.commit();
             } catch (Exception commitEx) {
                 boolean refunded = false;
                 try {
-                    refunded = refundBuyer(xconomyAPI, buyer.getUniqueId(), buyer.getName(), price);
+                    refunded = refundBuyer(xconomyAPI, task.buyerUuid, task.buyerName, price);
                 } catch (Exception refundEx) {
                     plugin.getLogger().severe("[全球商店] 退款补偿异常: " + refundEx.getMessage());
                 }
@@ -198,43 +191,14 @@ public class GlobalShopPurchaseManager {
                 throw commitEx;
             }
 
-            // 10. 给予买家物品（扣款成功、事务提交后）
-            byte[] finalItemData = itemData;
-            int finalAmount = amount;
-            String finalItemKey = itemKey;
-            double finalPrice = price;
-            double finalTax = taxAmount;
-
-            plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
-                Player onlineBuyer = Bukkit.getPlayer(task.buyerUuid);
-                if (onlineBuyer == null || !onlineBuyer.isOnline()) {
-                    // 买家已离线，创建待领取条目（完整数量）
-                    createPurchaseReturnEntry(task.buyerUuid, finalItemData, finalItemKey, null, finalAmount, listingId);
-                    return;
-                }
-
-                ItemStack item = ItemDataUtil.deserializeItem(finalItemData);
-                if (item != null) {
-                    item.setAmount(finalAmount);
-                    java.util.Map<Integer, ItemStack> leftover = onlineBuyer.getInventory().addItem(item);
-                    if (!leftover.isEmpty()) {
-                        // 背包空间不足，仅将未放入的物品存入待领取
-                        int leftoverCount = leftover.values().stream().mapToInt(ItemStack::getAmount).sum();
-                        if (leftoverCount > 0) {
-                            createPurchaseReturnEntry(task.buyerUuid, finalItemData, finalItemKey, null, leftoverCount, listingId);
-                        }
-                        onlineBuyer.sendMessage("§e背包空间不足，部分物品已存入待领取列表");
-                    }
-                } else {
-                    // 反序列化失败，保留原始数据存入待领取
-                    plugin.getLogger().warning("[全球商店] 购买物品反序列化失败，已创建待领取条目: listing=" + listingId);
-                    createPurchaseReturnEntry(task.buyerUuid, finalItemData, finalItemKey, null, finalAmount, listingId);
-                    onlineBuyer.sendMessage("§c物品数据异常，已存入待领取列表，请联系管理员");
-                }
-            });
+            // 10. 安全投递物品（在买家实体区域线程入包；离线/切服/满包/损坏自动转存待领取邮箱）
+            PlayerDeliveryUtil.deliverBytesOrStore(
+                    plugin, task.buyerUuid, itemData, itemKey, itemDisplayName,
+                    amount, PlayerDeliveryUtil.REASON_PURCHASE, listingId, null
+            );
 
             sendResult(task, GlobalShopPurchaseResult.success(
-                    "§a购买成功！", finalItemKey, finalAmount, finalPrice, finalTax));
+                    "§a购买成功！", itemKey, amount, price, taxAmount));
 
         } catch (Exception e) {
             try { if (conn != null) conn.rollback(); } catch (Exception ignored) {}
@@ -242,34 +206,15 @@ public class GlobalShopPurchaseManager {
             e.printStackTrace();
             sendResult(task, GlobalShopPurchaseResult.fail("§c购买失败，请稍后再试"));
         } finally {
-            try { if (conn != null) conn.close(); } catch (Exception ignored) {}
+            if (conn != null) {
+                try { conn.setAutoCommit(true); } catch (SQLException ignored) {}
+                try { conn.close(); } catch (Exception ignored) {}
+            }
         }
     }
 
-    /**
-     * 为买家创建购买物品的待领取条目（背包满、离线或反序列化失败时使用）
-     */
-    private void createPurchaseReturnEntry(UUID buyerUuid, byte[] itemData, String itemKey, String itemDisplayName, int amount, long listingId) {
-        plugin.getDatabaseQueue().submit("创建购买待领取", conn -> {
-            String sql = "INSERT INTO global_shop_returns (owner_uuid, listing_id, item_data, item_key, item_display_name, amount, earnings, reason, created_at, claimed) VALUES (?, ?, ?, ?, ?, ?, 0, 'PURCHASE', ?, FALSE)";
-            try (PreparedStatement ps = conn.prepareStatement(sql)) {
-                ps.setString(1, buyerUuid.toString());
-                ps.setLong(2, listingId);
-                ps.setBytes(3, itemData);
-                ps.setString(4, itemKey);
-                ps.setString(5, itemDisplayName);
-                ps.setInt(6, amount);
-                ps.setLong(7, System.currentTimeMillis());
-                ps.executeUpdate();
-            }
-            return null;
-        }, r -> {}, e -> plugin.getLogger().severe("创建购买待领取条目失败: " + e.getMessage()));
-    }
-
     private void sendResult(PurchaseTask task, GlobalShopPurchaseResult result) {
-        plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
-            task.callback.accept(result);
-        });
+        FoliaSchedulerUtil.runOnPlayer(plugin, task.buyerUuid, p -> task.callback.accept(result), null);
     }
 
     static boolean chargeBuyer(XConomyAPI api, UUID uuid, String name, double price) {
@@ -283,15 +228,7 @@ public class GlobalShopPurchaseManager {
     }
 
     public void shutdown() {
-        running = false;
-        executor.shutdown();
-        try {
-            if (!executor.awaitTermination(10, java.util.concurrent.TimeUnit.SECONDS)) {
-                executor.shutdownNow();
-            }
-        } catch (InterruptedException e) {
-            executor.shutdownNow();
-        }
+        // 执行器已统一由 FoliaShopPlugin 的 PlayerActionExecutor 托管
     }
 
     private record PurchaseTask(UUID buyerUuid, String buyerName, long listingId, Consumer<GlobalShopPurchaseResult> callback) {}

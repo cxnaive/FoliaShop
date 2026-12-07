@@ -1,6 +1,7 @@
 package dev.user.shop.economy;
 
 import dev.user.shop.FoliaShopPlugin;
+import dev.user.shop.util.FoliaSchedulerUtil;
 import org.black_ixx.playerpoints.PlayerPoints;
 import org.black_ixx.playerpoints.PlayerPointsAPI;
 import org.bukkit.entity.Player;
@@ -275,18 +276,22 @@ public class PlayerPointsManager {
             return;
         }
 
-        // PlayerPoints 没有原生异步API，使用全局调度器
-        plugin.getServer().getGlobalRegionScheduler().run(plugin, task -> {
+        UUID uuid = player.getUniqueId();
+        plugin.getPlayerActionExecutor().submit(uuid, "points:get", () -> {
             try {
-                int result = getPoints(player);
-                callback.accept(result);
+                int result = getPoints(uuid);
+                Runnable deliver = () -> callback.accept(result);
+                FoliaSchedulerUtil.runOnPlayer(plugin, player, deliver, deliver);
             } catch (Exception e) {
                 plugin.getLogger().warning("异步获取点数失败: " + e.getMessage());
-                if (errorCallback != null) {
-                    errorCallback.accept(e);
-                } else {
-                    callback.accept(0);
-                }
+                Runnable deliverErr = () -> {
+                    if (errorCallback != null) {
+                        errorCallback.accept(e);
+                    } else {
+                        callback.accept(0);
+                    }
+                };
+                FoliaSchedulerUtil.runOnPlayer(plugin, player, deliverErr, deliverErr);
             }
         });
     }
@@ -318,24 +323,23 @@ public class PlayerPointsManager {
             return;
         }
 
-        plugin.getServer().getGlobalRegionScheduler().run(plugin, task -> {
+        UUID uuid = player.getUniqueId();
+        plugin.getPlayerActionExecutor().submit(uuid, "points:take", () -> {
             try {
-                // 先检查余额
-                int balance = getPoints(player);
-                if (balance < amount) {
-                    callback.accept(false);
-                    return;
-                }
-                // 执行扣除
-                boolean result = takePoints(player, amount);
-                callback.accept(result);
+                int balance = getPoints(uuid);
+                boolean result = balance >= amount && takePoints(uuid, amount);
+                Runnable deliver = () -> callback.accept(result);
+                FoliaSchedulerUtil.runOnPlayer(plugin, player, deliver, deliver);
             } catch (Exception e) {
                 plugin.getLogger().warning("异步扣除点数失败: " + e.getMessage());
-                if (errorCallback != null) {
-                    errorCallback.accept(e);
-                } else {
-                    callback.accept(false);
-                }
+                Runnable deliverErr = () -> {
+                    if (errorCallback != null) {
+                        errorCallback.accept(e);
+                    } else {
+                        callback.accept(false);
+                    }
+                };
+                FoliaSchedulerUtil.runOnPlayer(plugin, player, deliverErr, deliverErr);
             }
         });
     }
@@ -367,17 +371,22 @@ public class PlayerPointsManager {
             return;
         }
 
-        plugin.getServer().getGlobalRegionScheduler().run(plugin, task -> {
+        UUID uuid = player.getUniqueId();
+        plugin.getPlayerActionExecutor().submit(uuid, "points:give", () -> {
             try {
-                boolean result = givePoints(player, amount);
-                callback.accept(result);
+                boolean result = givePoints(uuid, amount);
+                Runnable deliver = () -> callback.accept(result);
+                FoliaSchedulerUtil.runOnPlayer(plugin, player, deliver, deliver);
             } catch (Exception e) {
                 plugin.getLogger().warning("异步给予点数失败: " + e.getMessage());
-                if (errorCallback != null) {
-                    errorCallback.accept(e);
-                } else {
-                    callback.accept(false);
-                }
+                Runnable deliverErr = () -> {
+                    if (errorCallback != null) {
+                        errorCallback.accept(e);
+                    } else {
+                        callback.accept(false);
+                    }
+                };
+                FoliaSchedulerUtil.runOnPlayer(plugin, player, deliverErr, deliverErr);
             }
         });
     }
@@ -405,17 +414,22 @@ public class PlayerPointsManager {
             return;
         }
 
-        plugin.getServer().getGlobalRegionScheduler().run(plugin, task -> {
+        UUID uuid = player.getUniqueId();
+        plugin.getPlayerActionExecutor().submit(uuid, "points:set", () -> {
             try {
-                boolean result = setPoints(player, amount);
-                callback.accept(result);
+                boolean result = setPoints(uuid, amount);
+                Runnable deliver = () -> callback.accept(result);
+                FoliaSchedulerUtil.runOnPlayer(plugin, player, deliver, deliver);
             } catch (Exception e) {
                 plugin.getLogger().warning("异步设置点数失败: " + e.getMessage());
-                if (errorCallback != null) {
-                    errorCallback.accept(e);
-                } else {
-                    callback.accept(false);
-                }
+                Runnable deliverErr = () -> {
+                    if (errorCallback != null) {
+                        errorCallback.accept(e);
+                    } else {
+                        callback.accept(false);
+                    }
+                };
+                FoliaSchedulerUtil.runOnPlayer(plugin, player, deliverErr, deliverErr);
             }
         });
     }
