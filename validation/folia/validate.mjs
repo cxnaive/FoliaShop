@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import {
-  cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync,
+  cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -150,6 +150,7 @@ writeFileSync(
     'messages:',
     '  prefix: "<gold>[商店] <reset>"',
     '  no-permission: "<red>无权限"',
+    '  feature-disabled: "<red>该功能未启用"',
     '  config-reloaded: "<green>配置已重载"',
     '  purchase-success: "<green>成功购买 {item} x{amount}，花费 {cost} {currency}"',
     '  purchase-success-points: "<green>成功购买 {item} x{amount}，花费 {points} 点券"',
@@ -244,7 +245,7 @@ class ManagedServer {
     const deadline = Date.now() + 120_000;
     while (Date.now() < deadline) {
       if (this.proc.exitCode !== null) throw new Error(`Server exited early: ${this.proc.exitCode}`);
-      if (this.lines.some(l => l.includes('已加载') && l.includes('个商店商品'))) {
+      if (this.lines.some(l => (l.includes('已加载') && l.includes('个商店商品')) || l.includes('普通商店已禁用，跳过加载与数据库同步'))) {
         assert.ok(this.lines.some(l => l.includes('FoliaShop 插件已启用')), 'FoliaShop did not enable');
         await delay(500);
         return;
@@ -713,6 +714,162 @@ try {
   );
   assert.deepEqual(bad, [], `Unexpected errors in server log:\n${bad.join('\n')}`);
   pass('h2-server-log-clean');
+
+  // 7) Reboot SAME server in Pure GlobalShop Mode (shop.enabled=false, gacha.enabled=false, globalshop.enabled=true)
+  //    Verify: no *_example.yml generated, no DB shop_items pollution, disabled commands blocked,
+  //    /fshop MainMenuGUI centered GlobalShop layout, and top-level /globalshop (/gs) full roundtrip!
+  {
+    rmSync(join(fsDir, 'shop_example.yml'), { force: true });
+    rmSync(join(fsDir, 'gacha_example.yml'), { force: true });
+    writeFileSync(
+      join(fsDir, 'shop.yml'),
+      [
+        'enabled: false',
+        'allow-sell: true',
+        'sell-system:',
+        '  enabled: true',
+        'items:',
+        '  a_limited_diamond:',
+        '    item: "minecraft:diamond"',
+        '    buy-price: 9999.0',
+        '    stock: 999',
+        '    category: "qa_cat"',
+        '    slot: 10',
+        '  z_should_not_sync:',
+        '    item: "minecraft:dirt"',
+        '    buy-price: 1.0',
+        '    stock: 1',
+        '    category: "qa_cat"',
+        '    slot: 16',
+      ].join('\n') + '\n',
+    );
+    writeFileSync(
+      join(fsDir, 'gacha.yml'),
+      [
+        'enabled: false',
+        'display-entity:',
+        '  enabled: true',
+        'machines: {}',
+      ].join('\n') + '\n',
+    );
+
+    await server.start();
+
+    assert.equal(existsSync(join(fsDir, 'shop_example.yml')), false, 'shop_example.yml must NOT be extracted when shop.enabled=false');
+    assert.equal(existsSync(join(fsDir, 'gacha_example.yml')), false, 'gacha_example.yml must NOT be extracted when gacha.enabled=false');
+
+    const bootLog = server.lines.join('\n');
+    assert.ok(bootLog.includes('普通商店已禁用，跳过加载与数据库同步'), 'Expected shop skip log');
+    assert.ok(bootLog.includes('扭蛋系统已禁用，跳过加载'), 'Expected gacha skip log');
+    assert.ok(!bootLog.includes('扭蛋机概率显示已改为实际概率'), 'Gacha probability warning must NOT appear when gacha.enabled=false');
+
+    const gsBot = new ProtocolBot('ShopAdmin');
+    await gsBot.connect();
+    await server.probe('clearinv ShopAdmin', 'FSPROBE clearinv ShopAdmin done');
+    await server.probe('setbal ShopAdmin 500', 'FSPROBE setbal ShopAdmin 500');
+    await server.probe('give ShopAdmin GOLD_INGOT 2', 'FSPROBE give ShopAdmin GOLD_INGOT 2 done');
+    await delay(200);
+
+    // Disabled commands must all be rejected cleanly
+    for (const [cmd, expected] of [
+      ['/shop', '该功能未启用'],
+      ['/foliashop shop', '该功能未启用'],
+      ['/foliashop sell', '系统回收功能未启用'],
+      ['/gacha', '该功能未启用'],
+      ['/foliashop gacha', '该功能未启用'],
+      ['/foliashop admin', '该功能未启用'],
+    ]) {
+      const m = gsBot.messages.length;
+      gsBot.chat(cmd);
+      await gsBot.waitChat(expected, m);
+    }
+
+    // /fshop retains MainMenuGUI with centered GlobalShop layout: slot 11=全球商店, 13=我的上架, 15=待领取
+    for (const [slot, expectedTitle] of [
+      [11, '全球商店'],
+      [13, '我的上架'],
+      [15, '待领取物品'],
+    ]) {
+      let w = gsBot.windows.length;
+      gsBot.chat('/fshop');
+      const mainWin = await gsBot.waitWindow('主菜单', w);
+      w = gsBot.windows.length;
+      gsBot.click(mainWin, slot);
+      await gsBot.waitWindow(expectedTitle, w);
+      await gsBot.closeWindow();
+    }
+
+    // Top-level /gs sell -> list GOLD_INGOT:2 for 80 coins
+    {
+      let w = gsBot.windows.length;
+      gsBot.chat('/gs sell');
+      const subWin = await gsBot.waitWindow('上架物品', w);
+      gsBot.click(subWin, 81);
+      await delay(150);
+      gsBot.click(subWin, 10);
+      await delay(150);
+      let m = gsBot.messages.length;
+      gsBot.click(subWin, 49);
+      await gsBot.waitChat('请输入总售价', m);
+      m = gsBot.messages.length;
+      gsBot.chat('80');
+      await gsBot.waitChat('上架成功', m);
+      await delay(300);
+    }
+
+    // Top-level /globalshop opens browse GUI
+    {
+      const w = gsBot.windows.length;
+      gsBot.chat('/globalshop');
+      await gsBot.waitWindow('全球商店', w);
+      await gsBot.closeWindow();
+    }
+
+    // Top-level /gs manage -> cancel listing -> top-level /gs returns -> claim GOLD_INGOT:2 back
+    {
+      const w = gsBot.windows.length;
+      gsBot.chat('/gs manage');
+      const manageWin = await gsBot.waitWindow('我的上架', w);
+      await delay(400);
+      const m = gsBot.messages.length;
+      gsBot.click(manageWin, 10);
+      await gsBot.waitChat('已取消上架', m);
+      await delay(400);
+      await gsBot.closeWindow();
+    }
+    {
+      const w = gsBot.windows.length;
+      gsBot.chat('/gs returns');
+      const retWin = await gsBot.waitWindow('待领取物品', w);
+      await delay(400);
+      const m = gsBot.messages.length;
+      gsBot.click(retWin, 10);
+      await gsBot.waitChat('已领取物品', m);
+      await delay(400);
+      await gsBot.closeWindow();
+    }
+    const reclaimedInv = await server.probe('inv ShopAdmin', 'FSPROBE inv ShopAdmin ');
+    assert.ok(reclaimedInv.includes('GOLD_INGOT:2'), `Expected GOLD_INGOT:2 claimed via /gs returns, got ${reclaimedInv}`);
+
+    await gsBot.disconnect();
+    await server.stop();
+
+    // Offline H2 check: shop_items MUST be 100% untouched (zero pollution from disabled shop.yml!)
+    const afterRows = queryH2Offline("SELECT id, buy_price, stock FROM shop_items ORDER BY id");
+    assert.ok(afterRows.includes('id=a_limited_diamond\tbuy_price=100.00\tstock=13'),
+      `Pure GlobalShop mode must NOT overwrite existing shop_items! got:\n${afterRows}`);
+    assert.ok(!afterRows.includes('z_should_not_sync'),
+      `Pure GlobalShop mode must NOT insert disabled shop.yml items! got:\n${afterRows}`);
+
+    const pureLog = readFileSync(join(serverDir, 'logs/latest.log'), 'utf8');
+    const pureBad = pureLog.split(/\r?\n/).filter(l =>
+      l.includes('Thread failed main thread check')
+      || l.includes('IllegalPluginAccessException')
+      || (l.includes('[FoliaShop]') && (l.includes('ERROR') || l.includes('SEVERE') || l.includes('Exception'))),
+    );
+    assert.deepEqual(pureBad, [], `Unexpected errors in pure GlobalShop mode log:\n${pureBad.join('\n')}`);
+    pass('h2-pure-globalshop-mode-and-gs-command', '0 DB pollution, 0 example extract, /fshop menu + /globalshop(/gs) PASS');
+  }
 
   report.status = 'PASS';
   writeFileSync(join(serverDir, 'validation-report.json'), JSON.stringify(report, null, 2));

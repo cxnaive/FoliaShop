@@ -66,6 +66,9 @@ public class GachaCommand implements CommandExecutor, TabCompleter {
 
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
+        if (!plugin.getShopConfig().isGachaEnabled() || !sender.hasPermission("foliashop.gacha.use")) {
+            return List.of();
+        }
         List<String> completions = new ArrayList<>();
 
         if (args.length == 1) {

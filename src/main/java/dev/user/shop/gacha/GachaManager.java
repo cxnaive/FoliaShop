@@ -32,6 +32,12 @@ public class GachaManager {
 
     public void load() {
         machines.clear();
+        collectionSets.clear();
+
+        if (!plugin.getShopConfig().isGachaEnabled()) {
+            plugin.getLogger().info("扭蛋系统已禁用，跳过加载");
+            return;
+        }
 
         ConfigurationSection section = plugin.getShopConfig().getGachaMachines();
         if (section == null) {

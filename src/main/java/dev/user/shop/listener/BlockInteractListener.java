@@ -27,6 +27,10 @@ public class BlockInteractListener implements Listener {
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = false)
     public void onPlayerInteract(PlayerInteractEvent event) {
+        if (!plugin.getShopConfig().isGachaEnabled() || plugin.getGachaBlockManager() == null) {
+            return;
+        }
+
         // 只处理左键和右键点击方块
         if (event.getAction() != Action.LEFT_CLICK_BLOCK && event.getAction() != Action.RIGHT_CLICK_BLOCK) {
             return;

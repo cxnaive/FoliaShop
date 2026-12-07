@@ -20,10 +20,18 @@ public class ChunkListener implements Listener {
 
     @EventHandler
     public void onChunkLoad(ChunkLoadEvent event) {
+        if (!plugin.getShopConfig().isGachaEnabled()
+                || !plugin.getShopConfig().isDisplayEntityEnabled()
+                || plugin.getGachaDisplayManager() == null) {
+            return;
+        }
         Chunk chunk = event.getChunk();
 
         // 调度到区块位置的区域线程执行
         plugin.getServer().getRegionScheduler().execute(plugin, chunk.getBlock(0, 0, 0).getLocation(), () -> {
+            if (!plugin.getShopConfig().isGachaEnabled() || !plugin.getShopConfig().isDisplayEntityEnabled()) {
+                return;
+            }
             plugin.getGachaDisplayManager().onChunkLoad(
                 chunk.getWorld().getUID(),
                 chunk.getX(),

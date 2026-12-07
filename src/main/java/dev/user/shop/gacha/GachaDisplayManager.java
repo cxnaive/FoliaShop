@@ -270,6 +270,10 @@ public class GachaDisplayManager {
      * 从数据库加载现有的展示实体UUID到内存，以便能正确删除旧实体
      */
     public void loadAllDisplays() {
+        if (!plugin.getShopConfig().isGachaEnabled() || !plugin.getShopConfig().isDisplayEntityEnabled()) {
+            this.loaded = false;
+            return;
+        }
         plugin.getLogger().info("加载展示实体管理器，从数据库恢复现有实体记录...");
 
         // 从数据库加载所有绑定（包括display_entity_uuid）
@@ -302,7 +306,7 @@ public class GachaDisplayManager {
      * 未加载区块的绑定由 {@link #onChunkLoad} 在区块加载时重建。
      */
     public void rebuildLoadedDisplays() {
-        if (!plugin.getShopConfig().isDisplayEntityEnabled()) {
+        if (!plugin.getShopConfig().isGachaEnabled() || !plugin.getShopConfig().isDisplayEntityEnabled()) {
             return;
         }
         plugin.getGachaBlockManager().getAllBindings(bindings -> {
@@ -365,9 +369,15 @@ public class GachaDisplayManager {
      * 设置所有绑定的 outdated 标志，由各个实体的检测任务自行重建
      */
     public void reload() {
-        // 检查是否启用展示实体
-        if (!plugin.getShopConfig().isDisplayEntityEnabled()) {
-            plugin.getLogger().info("展示实体已禁用，跳过加载");
+        // 检查是否启用扭蛋与展示实体
+        if (!plugin.getShopConfig().isGachaEnabled() || !plugin.getShopConfig().isDisplayEntityEnabled()) {
+            this.loaded = false;
+            return;
+        }
+
+        if (!isLoaded()) {
+            loadAllDisplays();
+            rebuildLoadedDisplays();
             return;
         }
 
@@ -423,8 +433,8 @@ public class GachaDisplayManager {
      * 区块加载时恢复展示实体（必须在区域线程执行）
      */
     public void onChunkLoad(UUID worldUuid, int chunkX, int chunkZ) {
-        // 检查是否启用展示实体
-        if (!plugin.getShopConfig().isDisplayEntityEnabled()) {
+        // 检查是否启用扭蛋与展示实体
+        if (!plugin.getShopConfig().isGachaEnabled() || !plugin.getShopConfig().isDisplayEntityEnabled()) {
             return;
         }
 

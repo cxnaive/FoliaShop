@@ -46,6 +46,10 @@ public class GachaBlockManager {
      * 从数据库异步加载所有绑定（不阻塞）
      */
     private void loadBindingsAsync() {
+        if (!plugin.getShopConfig().isGachaEnabled()) {
+            blockBindings.clear();
+            return;
+        }
         plugin.getDatabaseQueue().submit("loadBindings", conn -> {
             List<GachaBlockBinding> bindings = new ArrayList<>();
             try (Statement stmt = conn.createStatement();

@@ -78,7 +78,9 @@ public class FoliaShopCommand implements CommandExecutor, TabCompleter {
                     sender.sendMessage(Component.text("此命令只能由玩家执行。").color(NamedTextColor.RED));
                     return true;
                 }
-                if (!plugin.getShopConfig().isAllowSell() || !plugin.getShopConfig().isSellSystemEnabled()) {
+                if (!plugin.getShopConfig().isShopEnabled()
+                        || !plugin.getShopConfig().isAllowSell()
+                        || !plugin.getShopConfig().isSellSystemEnabled()) {
                     player.sendMessage("§c系统回收功能未启用！");
                     return true;
                 }
@@ -119,25 +121,8 @@ public class FoliaShopCommand implements CommandExecutor, TabCompleter {
                     sender.sendMessage(Component.text("此命令只能由玩家执行。").color(NamedTextColor.RED));
                     return true;
                 }
-                if (!plugin.getShopConfig().isGlobalShopEnabled()) {
-                    player.sendMessage(plugin.getShopConfig().getComponent("feature-disabled"));
-                    return true;
-                }
-                if (!player.hasPermission("foliashop.globalshop.use")) {
-                    player.sendMessage(plugin.getShopConfig().getComponent("no-permission"));
-                    return true;
-                }
-                if (args.length >= 2) {
-                    String subArg = args[1].toLowerCase();
-                    switch (subArg) {
-                        case "sell", "submit" -> new dev.user.shop.gui.GlobalShopSubmitGUI(plugin, player).open();
-                        case "manage", "mylistings" -> new dev.user.shop.gui.GlobalShopManageGUI(plugin, player).open();
-                        case "returns", "claim" -> new dev.user.shop.gui.GlobalShopReturnsGUI(plugin, player).open();
-                        default -> new dev.user.shop.gui.GlobalShopBrowseGUI(plugin, player).open();
-                    }
-                } else {
-                    new dev.user.shop.gui.GlobalShopBrowseGUI(plugin, player).open();
-                }
+                String subArg = args.length >= 2 ? args[1] : null;
+                GlobalShopCommand.openFor(plugin, player, subArg);
             }
             case "pick" -> {
                 if (!(sender instanceof Player player)) {
@@ -190,11 +175,19 @@ public class FoliaShopCommand implements CommandExecutor, TabCompleter {
                     player.sendMessage(plugin.getShopConfig().getComponent("no-permission"));
                     return true;
                 }
+                if (!plugin.getShopConfig().isShopEnabled()) {
+                    player.sendMessage(plugin.getShopConfig().getComponent("feature-disabled"));
+                    return true;
+                }
                 new ShopAdminGUI(plugin, player).open();
             }
             case "reset" -> {
                 if (!sender.hasPermission("foliashop.admin")) {
                     sender.sendMessage(plugin.getShopConfig().getComponent("no-permission"));
+                    return true;
+                }
+                if (!plugin.getShopConfig().isShopEnabled()) {
+                    sender.sendMessage(plugin.getShopConfig().getComponent("feature-disabled"));
                     return true;
                 }
                 plugin.getShopManager().reloadFromConfig();
@@ -216,6 +209,10 @@ public class FoliaShopCommand implements CommandExecutor, TabCompleter {
                     player.sendMessage(plugin.getShopConfig().getComponent("no-permission"));
                     return true;
                 }
+                if (!plugin.getShopConfig().isGachaEnabled()) {
+                    player.sendMessage(plugin.getShopConfig().getComponent("feature-disabled"));
+                    return true;
+                }
                 handleBindBlockCommand(player, args);
             }
             case "unbindblock" -> {
@@ -227,11 +224,19 @@ public class FoliaShopCommand implements CommandExecutor, TabCompleter {
                     player.sendMessage(plugin.getShopConfig().getComponent("no-permission"));
                     return true;
                 }
+                if (!plugin.getShopConfig().isGachaEnabled()) {
+                    player.sendMessage(plugin.getShopConfig().getComponent("feature-disabled"));
+                    return true;
+                }
                 handleUnbindBlockCommand(player);
             }
             case "listblocks" -> {
                 if (!sender.hasPermission("foliashop.admin")) {
                     sender.sendMessage(plugin.getShopConfig().getComponent("no-permission"));
+                    return true;
+                }
+                if (!plugin.getShopConfig().isGachaEnabled()) {
+                    sender.sendMessage(plugin.getShopConfig().getComponent("feature-disabled"));
                     return true;
                 }
                 handleListBlocksCommand(sender, args);
@@ -241,11 +246,19 @@ public class FoliaShopCommand implements CommandExecutor, TabCompleter {
                     sender.sendMessage(plugin.getShopConfig().getComponent("no-permission"));
                     return true;
                 }
+                if (!plugin.getShopConfig().isShopEnabled()) {
+                    sender.sendMessage(plugin.getShopConfig().getComponent("feature-disabled"));
+                    return true;
+                }
                 handleExportShopCommand(sender);
             }
             case "stats" -> {
                 if (!sender.hasPermission("foliashop.admin")) {
                     sender.sendMessage(plugin.getShopConfig().getComponent("no-permission"));
+                    return true;
+                }
+                if (!plugin.getShopConfig().isGachaEnabled()) {
+                    sender.sendMessage(plugin.getShopConfig().getComponent("feature-disabled"));
                     return true;
                 }
                 handleStatsCommand(sender, args);
@@ -274,30 +287,46 @@ public class FoliaShopCommand implements CommandExecutor, TabCompleter {
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
         List<String> completions = new ArrayList<>();
+        boolean shopEnabled = plugin.getShopConfig().isShopEnabled();
+        boolean sellEnabled = shopEnabled && plugin.getShopConfig().isAllowSell() && plugin.getShopConfig().isSellSystemEnabled();
+        boolean gachaEnabled = plugin.getShopConfig().isGachaEnabled();
+        boolean globalShopEnabled = plugin.getShopConfig().isGlobalShopEnabled();
 
         if (args.length == 1) {
             completions.add("help");
-            if (sender.hasPermission("foliashop.use")) {
+            if (shopEnabled && sender.hasPermission("foliashop.shop.use")) {
                 completions.add("shop");
+            }
+            if (sellEnabled && sender.hasPermission("foliashop.shop.sell")) {
                 completions.add("sell");
+            }
+            if (gachaEnabled && sender.hasPermission("foliashop.gacha.use")) {
                 completions.add("gacha");
                 completions.add("collect");
                 completions.add("pick");
+            }
+            if (sender.hasPermission("foliashop.use") || sender.hasPermission("foliashop.globalshop.use")) {
                 completions.add("returns");
+            }
+            if (globalShopEnabled && sender.hasPermission("foliashop.globalshop.use")) {
                 completions.add("globalshop");
             }
             if (sender.hasPermission("foliashop.admin")) {
                 completions.add("reload");
-                completions.add("admin");
-                completions.add("reset");
                 completions.add("clean");
-                completions.add("bindblock");
-                completions.add("unbindblock");
-                completions.add("listblocks");
-                completions.add("exportshop");
                 completions.add("export");
                 completions.add("import");
-                completions.add("stats");
+                if (shopEnabled) {
+                    completions.add("admin");
+                    completions.add("reset");
+                    completions.add("exportshop");
+                }
+                if (gachaEnabled) {
+                    completions.add("bindblock");
+                    completions.add("unbindblock");
+                    completions.add("listblocks");
+                    completions.add("stats");
+                }
             }
             return completions.stream()
                 .filter(s -> s.toLowerCase().startsWith(args[0].toLowerCase()))
@@ -305,14 +334,15 @@ public class FoliaShopCommand implements CommandExecutor, TabCompleter {
         }
 
         // globalshop 命令的参数补全
-        if (args.length == 2 && args[0].equalsIgnoreCase("globalshop") && sender.hasPermission("foliashop.globalshop.use")) {
-            return List.of("sell", "manage", "returns").stream()
+        if (args.length == 2 && args[0].equalsIgnoreCase("globalshop")
+                && globalShopEnabled && sender.hasPermission("foliashop.globalshop.use")) {
+            return GlobalShopCommand.subCommandsFor(sender).stream()
                 .filter(s -> s.toLowerCase().startsWith(args[1].toLowerCase()))
                 .toList();
         }
 
         // collect 命令的参数补全
-        if (args[0].equalsIgnoreCase("collect") && sender.hasPermission("foliashop.gacha.use")) {
+        if (args[0].equalsIgnoreCase("collect") && gachaEnabled && sender.hasPermission("foliashop.gacha.use")) {
             if (args.length == 2) {
                 return List.of("claim").stream()
                     .filter(s -> s.toLowerCase().startsWith(args[1].toLowerCase()))
@@ -327,7 +357,7 @@ public class FoliaShopCommand implements CommandExecutor, TabCompleter {
         }
 
         // pick 命令的参数补全（扭蛋机ID）
-        if (args[0].equalsIgnoreCase("pick") && sender.hasPermission("foliashop.gacha.use")) {
+        if (args[0].equalsIgnoreCase("pick") && gachaEnabled && sender.hasPermission("foliashop.gacha.use")) {
             if (args.length == 2) {
                 return plugin.getGachaManager().getEnabledMachines().stream()
                     .filter(m -> m.isMilepostEnabled())
@@ -347,7 +377,7 @@ public class FoliaShopCommand implements CommandExecutor, TabCompleter {
         }
 
         // bindblock 命令的参数补全（扭蛋机ID）
-        if (args.length == 2 && args[0].equalsIgnoreCase("bindblock")) {
+        if (args.length == 2 && args[0].equalsIgnoreCase("bindblock") && gachaEnabled) {
             if (sender.hasPermission("foliashop.admin")) {
                 return plugin.getGachaManager().getAllMachines().stream()
                     .map(machine -> machine.getId())
@@ -357,7 +387,7 @@ public class FoliaShopCommand implements CommandExecutor, TabCompleter {
         }
 
         // listblocks 命令的参数补全（扭蛋机ID，可选）
-        if (args.length == 2 && args[0].equalsIgnoreCase("listblocks")) {
+        if (args.length == 2 && args[0].equalsIgnoreCase("listblocks") && gachaEnabled) {
             if (sender.hasPermission("foliashop.admin")) {
                 return plugin.getGachaManager().getAllMachines().stream()
                     .map(machine -> machine.getId())
@@ -397,7 +427,7 @@ public class FoliaShopCommand implements CommandExecutor, TabCompleter {
         }
 
         // stats 命令的参数补全
-        if (args[0].equalsIgnoreCase("stats") && sender.hasPermission("foliashop.admin")) {
+        if (args[0].equalsIgnoreCase("stats") && gachaEnabled && sender.hasPermission("foliashop.admin")) {
             if (args.length == 2) {
                 // 第二个参数：玩家名（可选，输入 - 表示所有玩家）或扭蛋机ID
                 List<String> suggestions = new ArrayList<>();
@@ -434,34 +464,49 @@ public class FoliaShopCommand implements CommandExecutor, TabCompleter {
     }
 
     private void sendHelp(CommandSender sender) {
+        boolean shopEnabled = plugin.getShopConfig().isShopEnabled();
+        boolean sellEnabled = shopEnabled && plugin.getShopConfig().isAllowSell() && plugin.getShopConfig().isSellSystemEnabled();
+        boolean gachaEnabled = plugin.getShopConfig().isGachaEnabled();
+        boolean globalShopEnabled = plugin.getShopConfig().isGlobalShopEnabled();
+
         sender.sendMessage("§6========== FoliaShop 帮助 ==========");
         sender.sendMessage("§e/foliashop §7- 打开主菜单");
-        sender.sendMessage("§e/foliashop shop §7- 打开商店");
-        sender.sendMessage("§e/foliashop sell §7- 打开出售界面");
-        sender.sendMessage("§e/foliashop gacha §7- 打开扭蛋");
+        if (shopEnabled) {
+            sender.sendMessage("§e/foliashop shop §7- 打开商店");
+            sender.sendMessage("§e/shop §7- 打开商店");
+        }
+        if (sellEnabled) {
+            sender.sendMessage("§e/foliashop sell §7- 打开出售界面");
+        }
+        if (gachaEnabled) {
+            sender.sendMessage("§e/foliashop gacha §7- 打开扭蛋");
+            sender.sendMessage("§e/gacha §7- 打开扭蛋");
+            sender.sendMessage("§e/foliashop collect §7- 打开收集兑换");
+            sender.sendMessage("§e/foliashop collect claim <id> §7- 领取收集奖励");
+        }
         sender.sendMessage("§e/foliashop returns §7- 查看待领取物品/收益");
-        sender.sendMessage("§e/foliashop globalshop §7- 打开全球商店");
-        sender.sendMessage("§e/foliashop globalshop sell §7- 上架物品");
-        sender.sendMessage("§e/foliashop globalshop manage §7- 我的上架");
-        sender.sendMessage("§e/foliashop globalshop returns §7- 待领取物品");
-        sender.sendMessage("§e/foliashop collect §7- 打开收集兑换");
-        sender.sendMessage("§e/foliashop collect claim <id> §7- 领取收集奖励");
+        if (globalShopEnabled) {
+            sender.sendMessage("§e/globalshop (/gs) §7- 打开全球商店");
+            sender.sendMessage("§e/globalshop sell §7- 上架物品");
+            sender.sendMessage("§e/globalshop manage §7- 我的上架");
+            sender.sendMessage("§e/globalshop returns §7- 待领取物品");
+        }
         if (sender.hasPermission("foliashop.admin")) {
             sender.sendMessage("§e/foliashop reload §7- 重载配置");
-            sender.sendMessage("§e/foliashop admin §7- 打开商店管理界面");
-            sender.sendMessage("§e/foliashop reset §7- 清空数据库并从配置重新加载");
             sender.sendMessage("§e/foliashop clean <天数> §7- 清理旧数据 (5/10/30)");
-        }
-        sender.sendMessage("§e/shop §7- 打开商店");
-        sender.sendMessage("§e/gacha §7- 打开扭蛋");
-        if (sender.hasPermission("foliashop.admin")) {
-            sender.sendMessage("§e/foliashop bindblock <machineId> §7- 绑定看向的方块到扭蛋机");
-            sender.sendMessage("§e/foliashop unbindblock §7- 解绑看向的方块");
-            sender.sendMessage("§e/foliashop listblocks [machineId] §7- 列出方块绑定");
-            sender.sendMessage("§e/foliashop exportshop §7- 导出商店数据到 backup_shop.yml");
+            if (shopEnabled) {
+                sender.sendMessage("§e/foliashop admin §7- 打开商店管理界面");
+                sender.sendMessage("§e/foliashop reset §7- 清空数据库并从配置重新加载");
+                sender.sendMessage("§e/foliashop exportshop §7- 导出商店数据到 backup_shop.yml");
+            }
+            if (gachaEnabled) {
+                sender.sendMessage("§e/foliashop bindblock <machineId> §7- 绑定看向的方块到扭蛋机");
+                sender.sendMessage("§e/foliashop unbindblock §7- 解绑看向的方块");
+                sender.sendMessage("§e/foliashop listblocks [machineId] §7- 列出方块绑定");
+                sender.sendMessage("§e/foliashop stats [-|<玩家名>] <machineId> <rewardId> §7- 查询奖品统计");
+            }
             sender.sendMessage("§e/foliashop export [full|config|state] §7- 导出数据库备份");
             sender.sendMessage("§e/foliashop import <文件名> [replace|merge] §7- 从备份恢复数据库");
-            sender.sendMessage("§e/foliashop stats [-|<玩家名>] <machineId> <rewardId> §7- 查询奖品统计");
         }
         sender.sendMessage("§6==================================");
     }

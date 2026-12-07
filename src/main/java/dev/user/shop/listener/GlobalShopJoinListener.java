@@ -32,7 +32,7 @@ public class GlobalShopJoinListener implements Listener {
                 if (count == null || count <= 0) return;
                 FoliaSchedulerUtil.runOnPlayer(plugin, player, () -> {
                     String cmd = plugin.getShopConfig().isGlobalShopEnabled()
-                            ? "/foliashop globalshop returns"
+                            ? "/globalshop returns"
                             : "/foliashop returns";
                     player.sendMessage("§e你有 §6" + count + " §e件未领取的物品/收益，使用 §6" + cmd + " §e查看");
                 });

@@ -34,10 +34,10 @@ public class GlobalShopManager {
         this.sessionManager = new GlobalShopSessionManager(plugin);
         this.purchaseManager = new GlobalShopPurchaseManager(plugin);
         this.returnManager = new GlobalShopReturnManager(plugin);
-        if (plugin.getShopConfig().isGlobalShopMaintenanceEnabled()) {
+        if (plugin.getShopConfig().isGlobalShopEnabled() && plugin.getShopConfig().isGlobalShopMaintenanceEnabled()) {
             startExpiryCheck();
             startCleanupTask();
-        } else {
+        } else if (plugin.getShopConfig().isGlobalShopEnabled()) {
             plugin.getLogger().info("[全球商店] 本服已关闭 maintenance-enabled，跳过过期扫描与历史清理任务");
         }
     }

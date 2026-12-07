@@ -28,6 +28,11 @@ commands:
     description: 打开扭蛋界面
     permission: foliashop.gacha.use
     usage: /gacha [扭蛋机ID]
+  globalshop:
+    description: 打开全球商店
+    aliases: [gs]
+    permission: foliashop.globalshop.use
+    usage: /globalshop [sell|manage|returns]
 
 permissions:
   foliashop.use:

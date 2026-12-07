@@ -252,6 +252,9 @@ messages:
 # =============================
 # 全球商店设置 (玩家间交易)
 # =============================
+# 提示：若本服只需「纯全球商店」模式，可将 shop.yml 与 gacha.yml 中的 enabled 设为 false
+# （或直接在 config.yml 中配置 shop.enabled: false / gacha.enabled: false 且不放置对应子文件），
+# 系统将自动跳过普通商店同步、系统回收与扭蛋展示实体加载，避免跨服共享库被覆盖。
 globalshop:
   # 是否启用全球商店功能
   enabled: false

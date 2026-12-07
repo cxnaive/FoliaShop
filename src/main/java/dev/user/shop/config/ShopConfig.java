@@ -244,15 +244,32 @@ public class ShopConfig {
     public void load() {
         this.config = plugin.getConfig();
 
-        // 首次运行时释放示例拆分配置文件
-        saveExampleIfNotExists("shop_example.yml");
-        saveExampleIfNotExists("gacha_example.yml");
+        // 按需加载 shop.yml / gacha.yml：
+        // 若主配置已显式关闭 shop.enabled / gacha.enabled 且子文件尚未创建，则不释放默认文件；
+        // 仅当对应模块启用时才释放 *_example.yml 并合并子配置文件，避免禁用模块触发无用加载或跨服污染。
+        File shopFile = new File(plugin.getDataFolder(), "shop.yml");
+        if (shopFile.exists() || config.getBoolean("shop.enabled", true)) {
+            this.shopConfig = loadOrCreateConfig("shop.yml");
+        } else {
+            this.shopConfig = new YamlConfiguration();
+        }
+        this.shopEnabled = getShopBoolean("enabled", true);
+        if (this.shopEnabled) {
+            saveExampleIfNotExists("shop_example.yml");
+            mergeExtraConfigs("shop_", this.shopConfig);
+        }
 
-        // 加载单独的配置文件（如果存在）
-        this.shopConfig = loadOrCreateConfig("shop.yml");
-        mergeExtraConfigs("shop_", this.shopConfig);
-        this.gachaConfig = loadOrCreateConfig("gacha.yml");
-        mergeExtraConfigs("gacha_", this.gachaConfig);
+        File gachaFile = new File(plugin.getDataFolder(), "gacha.yml");
+        if (gachaFile.exists() || config.getBoolean("gacha.enabled", true)) {
+            this.gachaConfig = loadOrCreateConfig("gacha.yml");
+        } else {
+            this.gachaConfig = new YamlConfiguration();
+        }
+        this.gachaEnabled = getGachaBoolean("enabled", true);
+        if (this.gachaEnabled) {
+            saveExampleIfNotExists("gacha_example.yml");
+            mergeExtraConfigs("gacha_", this.gachaConfig);
+        }
 
         // 数据库设置（仅从主配置读取）
         this.databaseType = config.getString("database.type", "h2");
@@ -275,21 +292,17 @@ public class ShopConfig {
         this.exchangeEnabled = config.getBoolean("economy.exchange.enabled", true);
         this.exchangeRate = config.getDouble("economy.exchange.rate", 2.0);
 
-        // 商店设置（优先从 shop.yml 读取，shop.yml 中在根级别）
-        this.shopEnabled = getShopBoolean("enabled", true);
+        // 商店设置（优先从 shop.yml 读取，shop.yml 中在根级别；shop.enabled=false 自动连带关闭系统回收）
         this.shopTitle = getShopString("title", "系统商店");
-        this.allowSell = getShopBoolean("allow-sell", true);
+        this.allowSell = this.shopEnabled && getShopBoolean("allow-sell", true);
         this.sellDiscount = getShopDouble("sell-discount", 0.7);
         this.logTransactions = getShopBoolean("log-transactions", true);
         this.refreshInterval = getShopInt("refresh-interval", 0);
         this.dailyBuyLimit = getShopInt("daily-buy-limit", 0);
 
-        // 系统回收设置（优先从 shop.yml 读取，shop.yml 中在根级别）
-        this.sellSystemEnabled = getShopBoolean("sell-system.enabled", true);
+        // 系统回收设置（随普通商店总开关联动）
+        this.sellSystemEnabled = this.shopEnabled && getShopBoolean("sell-system.enabled", true);
         this.addStockOnSell = getShopBoolean("sell-system.add-stock-on-sell", false);
-
-        // 扭蛋设置（优先从 gacha.yml 读取，gacha.yml 中在根级别）
-        this.gachaEnabled = getGachaBoolean("enabled", true);
 
         // 全球商店设置（仅从主配置读取）
         this.globalShopEnabled = config.getBoolean("globalshop.enabled", true);
@@ -300,8 +313,8 @@ public class ShopConfig {
         this.globalShopExpiredRetainDays = config.getInt("globalshop.expired-retain-days", 30);
         this.globalShopMaintenanceEnabled = config.getBoolean("globalshop.maintenance-enabled", true);
 
-        // 展示实体设置（gacha.yml 中 display-entity 在根级别）
-        this.displayEntityEnabled = getGachaBoolean("display-entity.enabled", true);
+        // 展示实体设置（随扭蛋总开关联动，gacha.enabled=false 时自动禁用）
+        this.displayEntityEnabled = this.gachaEnabled && getGachaBoolean("display-entity.enabled", true);
         this.displayEntityScale = (float) getGachaDouble("display-entity.scale", 0.8);
         this.displayEntityRotationY = (float) getGachaDouble("display-entity.rotation-y", 45.0);
         this.displayEntityFacePlayer = getGachaBoolean("display-entity.face-player", false);

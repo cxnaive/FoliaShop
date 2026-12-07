@@ -36,6 +36,11 @@ public class ShopManager {
         categories.clear();
         itemCacheBySimilarity.clear();
 
+        if (!plugin.getShopConfig().isShopEnabled()) {
+            plugin.getLogger().info("普通商店已禁用，跳过加载与数据库同步");
+            return;
+        }
+
         // 加载分类
         loadCategories();
 

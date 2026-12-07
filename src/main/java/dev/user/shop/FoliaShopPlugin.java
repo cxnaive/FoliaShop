@@ -2,6 +2,7 @@ package dev.user.shop;
 
 import dev.user.shop.command.FoliaShopCommand;
 import dev.user.shop.command.GachaCommand;
+import dev.user.shop.command.GlobalShopCommand;
 import dev.user.shop.command.ShopCommand;
 import dev.user.shop.config.ShopConfig;
 import dev.user.shop.database.BackupManager;
@@ -79,12 +80,14 @@ public class FoliaShopPlugin extends JavaPlugin {
             getLogger().info("使用 MySQL 数据库，支持跨服部署");
         }
 
-        // 概率显示警告
-        getLogger().warning("============================================");
-        getLogger().warning("扭蛋机概率显示已改为实际概率（归一化后）");
-        getLogger().warning("注意：保底规则、稀有度判断仍使用配置中的相对概率");
-        getLogger().warning("这不会影响抽奖逻辑，仅影响概率显示");
-        getLogger().warning("============================================");
+        // 仅在扭蛋模块启用时输出概率提示
+        if (shopConfig.isGachaEnabled()) {
+            getLogger().warning("============================================");
+            getLogger().warning("扭蛋机概率显示已改为实际概率（归一化后）");
+            getLogger().warning("注意：保底规则、稀有度判断仍使用配置中的相对概率");
+            getLogger().warning("这不会影响抽奖逻辑，仅影响概率显示");
+            getLogger().warning("============================================");
+        }
 
         // 初始化数据库队列与按玩家 UUID 串行的并发执行器
         this.databaseQueue = new DatabaseQueue(this);
@@ -99,9 +102,11 @@ public class FoliaShopPlugin extends JavaPlugin {
         this.playerPointsManager = new PlayerPointsManager(this);
         playerPointsManager.init();
 
-        // 初始化 Aiyatsbus 更多附魔系统（软依赖，附魔书扭蛋用）
+        // 初始化 Aiyatsbus 更多附魔系统（软依赖，仅扭蛋模块启用时初始化）
         this.aiyatsbusEnchantManager = new AiyatsbusEnchantManager(this);
-        aiyatsbusEnchantManager.init();
+        if (shopConfig.isGachaEnabled()) {
+            aiyatsbusEnchantManager.init();
+        }
 
         // 初始化 CraftEngine pack 抽取管理器（CE pack 扭蛋用，CE 为硬依赖）
         this.craftEnginePackManager = new CraftEnginePackManager(this);
@@ -131,12 +136,16 @@ public class FoliaShopPlugin extends JavaPlugin {
 
             // 初始化扭蛋机展示实体管理器
             this.gachaDisplayManager = new GachaDisplayManager(this);
-            this.gachaDisplayManager.loadAllDisplays();
-            // unload+load 后残留实体无动画任务驱动（Folia 在 plugin disable 时取消所有绑定任务），
-            // 主动重建已加载区块的展示实体以恢复动画；未加载区块由 onChunkLoad 重建
-            this.gachaDisplayManager.rebuildLoadedDisplays();
+            if (shopConfig.isGachaEnabled() && shopConfig.isDisplayEntityEnabled()) {
+                this.gachaDisplayManager.loadAllDisplays();
+                // unload+load 后残留实体无动画任务驱动（Folia 在 plugin disable 时取消所有绑定任务），
+                // 主动重建已加载区块的展示实体以恢复动画；未加载区块由 onChunkLoad 重建
+                this.gachaDisplayManager.rebuildLoadedDisplays();
+            }
 
-            getLogger().info("商店和扭蛋系统已加载完成！");
+            getLogger().info("模块初始化完成！（普通商店: " + (shopConfig.isShopEnabled() ? "开" : "关")
+                    + "，扭蛋: " + (shopConfig.isGachaEnabled() ? "开" : "关")
+                    + "，全球商店: " + (shopConfig.isGlobalShopEnabled() ? "开" : "关") + "）");
         }, 2L);
 
         // 注册命令（提前注册，不影响命令使用）
@@ -216,16 +225,26 @@ public class FoliaShopPlugin extends JavaPlugin {
         GachaCommand gachaCommand = new GachaCommand(this);
         getCommand("gacha").setExecutor(gachaCommand);
         getCommand("gacha").setTabCompleter(gachaCommand);
+
+        GlobalShopCommand globalShopCommand = new GlobalShopCommand(this);
+        getCommand("globalshop").setExecutor(globalShopCommand);
+        getCommand("globalshop").setTabCompleter(globalShopCommand);
     }
 
     public void reload() {
         reloadConfig();
         shopConfig.load();
+        if (shopConfig.isGachaEnabled() && aiyatsbusEnchantManager != null && !aiyatsbusEnchantManager.isEnabled()) {
+            aiyatsbusEnchantManager.init();
+        }
         if (shopManager != null) {
             shopManager.reload();
         }
         if (gachaManager != null) {
             gachaManager.reload();
+        }
+        if (gachaBlockManager != null) {
+            gachaBlockManager.reload();
         }
         if (gachaDisplayManager != null) {
             gachaDisplayManager.reload();
