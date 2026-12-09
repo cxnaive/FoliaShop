@@ -457,6 +457,7 @@ public class ShopConfig {
             case "sell-menu" -> "出售物品";
             case "transaction-history" -> "交易记录";
             case "globalshop" -> "全球商店";
+            case "globalshop-confirm" -> "确认购买";
             case "globalshop-submit" -> "上架物品";
             case "globalshop-returns" -> "待领取物品";
             case "globalshop-manage" -> "我的上架";

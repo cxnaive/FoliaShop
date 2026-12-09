@@ -55,6 +55,7 @@ public class GlobalShopBrowseGUI extends AbstractGUI {
 
                         List<String> lore = new ArrayList<>();
                         lore.add("");
+                        lore.add("§8────────────────");
                         lore.add("§7卖家: §f" + listing.getSellerName());
                         lore.add("§7数量: §f" + listing.getAmount());
                         lore.add("§7售价: §e" + String.format("%.2f", listing.getPrice()) + " " + plugin.getShopConfig().getCurrencyName());
@@ -68,10 +69,14 @@ public class GlobalShopBrowseGUI extends AbstractGUI {
                             lore.add("§7剩余时间: §c即将过期");
                         }
                         lore.add("");
-                        lore.add("§a点击购买");
+                        if (player.getUniqueId().toString().equals(listing.getSellerUuid())) {
+                            lore.add("§7这是你上架的商品");
+                        } else {
+                            lore.add("§a点击进入购买确认");
+                        }
 
-                        ItemUtil.setLore(displayItem, lore);
-                        setItem(slots[i], displayItem, p -> handlePurchase(p, listing));
+                        ItemUtil.addLore(displayItem, lore);
+                        setItem(slots[i], displayItem, p -> handleSelectListing(p, listing));
                     }
                 }
 
@@ -81,14 +86,12 @@ public class GlobalShopBrowseGUI extends AbstractGUI {
         );
     }
 
-    private void handlePurchase(Player player, GlobalShopListing listing) {
-        // 执行购买（服务端会处理背包满的情况，溢出物品存入待领取）
-        player.closeInventory();
-        player.sendMessage("§e正在购买...");
-
-        plugin.getGlobalShopManager().getPurchaseManager().submitPurchase(player, listing.getId(), result ->
-            FoliaSchedulerUtil.runOnPlayer(plugin, player, () -> player.sendMessage(result.getMessage()))
-        );
+    void handleSelectListing(Player player, GlobalShopListing listing) {
+        if (player.getUniqueId().toString().equals(listing.getSellerUuid())) {
+            player.sendMessage("§c不能购买自己上架的物品");
+            return;
+        }
+        new GlobalShopConfirmGUI(plugin, player, listing, page).open();
     }
 
     private void setupNavigation(int loadedCount) {

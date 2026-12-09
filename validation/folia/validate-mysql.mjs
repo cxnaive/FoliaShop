@@ -899,20 +899,22 @@ try {
     await serverB.probe('setbal BuyerB 1000', 'FSPROBE setbal BuyerB 1000');
     await delay(200);
 
-    const openBrowse = async (bot) => {
-      const idx = bot.windows.length;
+    const openConfirm = async (bot) => {
+      let idx = bot.windows.length;
       bot.chat('/foliashop globalshop');
       const win = await bot.waitWindow('全球商店', idx);
       await delay(400);
-      return win;
+      idx = bot.windows.length;
+      bot.click(win, 10);
+      return bot.waitWindow('确认购买', idx);
     };
-    const [bWinA, bWinB] = await Promise.all([openBrowse(buyerA), openBrowse(buyerB)]);
+    const [cWinA, cWinB] = await Promise.all([openConfirm(buyerA), openConfirm(buyerB)]);
     const mA = buyerA.messages.length;
     const mB = buyerB.messages.length;
 
-    // Simultaneous buy clicks across SERVER_A and SERVER_B!
-    buyerA.click(bWinA, 10);
-    buyerB.click(bWinB, 10);
+    // Simultaneous confirm-buy clicks (slot 11) across SERVER_A and SERVER_B!
+    buyerA.click(cWinA, 11);
+    buyerB.click(cWinB, 11);
 
     const [gsResA, gsResB] = await Promise.all([
       buyerA.waitAnyChat(['购买成功', '已售出', '已被他人购买'], mA),
@@ -1025,21 +1027,23 @@ try {
       await delay(400);
       return win;
     };
-    const openBrowse = async (bot) => {
-      const idx = bot.windows.length;
+    const openConfirm = async (bot) => {
+      let idx = bot.windows.length;
       bot.chat('/foliashop globalshop');
       const win = await bot.waitWindow('全球商店', idx);
       await delay(400);
-      return win;
+      idx = bot.windows.length;
+      bot.click(win, 10);
+      return bot.waitWindow('确认购买', idx);
     };
 
-    const [manageWin, browseWin] = await Promise.all([openManage(sellerB2), openBrowse(buyerA)]);
+    const [manageWin, confirmWin] = await Promise.all([openManage(sellerB2), openConfirm(buyerA)]);
     const mCancel = sellerB2.messages.length;
     const mBuy = buyerA.messages.length;
 
-    // Fire Cancel on SERVER_B and Buy on SERVER_A simultaneously!
+    // Fire Cancel on SERVER_B (slot 10) and Confirm-Buy on SERVER_A (slot 11) simultaneously!
     sellerB2.click(manageWin, 10);
-    buyerA.click(browseWin, 10);
+    buyerA.click(confirmWin, 11);
 
     const [cancelReply, buyReply] = await Promise.all([
       sellerB2.waitAnyChat(['已取消上架', '取消失败'], mCancel),

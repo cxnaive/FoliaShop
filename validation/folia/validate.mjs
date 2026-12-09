@@ -650,8 +650,23 @@ try {
     buyer3.chat('/foliashop globalshop');
     const browseWin = await buyer3.waitWindow('全球商店', w);
     await delay(400);
+
+    // 1) Click listing -> opens GlobalShopConfirmGUI ("确认购买") -> click Cancel (slot 15) -> returns to "全球商店" without buying!
+    w = buyer3.windows.length;
+    buyer3.click(browseWin, 10);
+    const confirmCancelWin = await buyer3.waitWindow('确认购买', w);
+    w = buyer3.windows.length;
+    buyer3.click(confirmCancelWin, 15); // Cancel
+    const browseWin2 = await buyer3.waitWindow('全球商店', w);
+    await delay(400);
+    assert.equal(await server.bal('ShopBuyer'), 1000, 'Cancelling purchase confirmation must NOT charge coins');
+
+    // 2) Click listing again -> opens "确认购买" -> click Confirm (slot 11) -> completes purchase!
+    w = buyer3.windows.length;
+    buyer3.click(browseWin2, 10);
+    const confirmBuyWin = await buyer3.waitWindow('确认购买', w);
     const m = buyer3.messages.length;
-    buyer3.click(browseWin, 10); // Buy LAPIS_LAZULI:3 for 200
+    buyer3.click(confirmBuyWin, 11); // Confirm buy LAPIS_LAZULI:3 for 200
     await buyer3.waitChat('购买成功', m);
     await buyer3.waitChat('已存入待领取列表', m);
     await delay(300);

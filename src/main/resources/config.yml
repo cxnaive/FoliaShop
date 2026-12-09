@@ -90,6 +90,7 @@ gui:
     gacha-history: "<aqua>抽奖记录"
     sell-menu: "<blue>出售物品"
     globalshop: "<dark_purple>全球商店"
+    globalshop-confirm: "<gold>确认购买"
     globalshop-submit: "<blue>上架物品"
     globalshop-returns: "<gold>待领取物品"
     globalshop-manage: "<green>我的上架"
